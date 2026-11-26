@@ -1,0 +1,1981 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express from 'express';
+import { initializeApp as initializeAdminApp, getApps as getAdminApps, getApp as getAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  BILLIARD_EMOTES,
+  DAILY_REWARD_SCHEDULE,
+  DEFAULT_FREE_OWNED_ITEMS,
+  getCueStats,
+  PHYSICS_PARAMS,
+  QUICK_CHAT_MESSAGES,
+  sanitizeEntryFee,
+  SHOP_CATALOG,
+} from './src/game/constants.ts';
+import { applyXpProgress, calculateEloDelta, computeMatchRewards } from './src/game/elo.ts';
+import {
+  applyCueShot,
+  areBallsMoving,
+  cloneBalls,
+  findSafeCueBallSpot,
+  isValidCueBallPlacement,
+  stepPhysicsFrame,
+} from './src/game/physics.ts';
+import { createInitialRulesState, createRackForVariant } from './src/game/rack.ts';
+import { extractRoomCode } from './src/game/roomCode.ts';
+import { evaluateShotOutcome } from './src/game/rules.ts';
+import { computeAiShot, chooseAiCueBallPlacement } from './src/game/ai.ts';
+import type {
+  BallState,
+  GameVariant,
+  MatchFormat,
+  MatchRulesState,
+  PlayerSlot,
+  ShotInput,
+  ShotTelemetry,
+  UserProfile,
+} from './src/game/types.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Initialize Firebase Admin ONLY for ID Token verification (no IAM required)
+let firebaseProjectId = '';
+try {
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+    if (cfg.projectId && cfg.projectId !== 'remixed-project-id') {
+      firebaseProjectId = cfg.projectId;
+    }
+  }
+} catch {
+  // Handled gracefully
+}
+
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  crypto
+    .createHash('sha256')
+    .update(`zenn-billiard-session:${firebaseProjectId || 'local-dev'}`)
+    .digest('hex');
+
+if (firebaseProjectId) {
+  const adminApp = getAdminApps().length
+    ? getAdminApp()
+    : initializeAdminApp({ projectId: firebaseProjectId });
+  void adminApp;
+}
+
+// ============================================================================
+// HMAC Token Helpers for Guest Sessions & Match Reconnect Tokens
+// ============================================================================
+function signPayload(payload: object): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifySignedPayload<T>(token: string): T | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [data, sig] = parts;
+    const expected = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    return JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+interface VerifiedIdentity {
+  uid: string;
+  isGuest: boolean;
+  email?: string;
+}
+
+async function authenticateBearer(authHeader?: string): Promise<VerifiedIdentity | null> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  // 1. Check HMAC guest token
+  if (token.startsWith('guest_')) {
+    const raw = token.slice(6);
+    const parsed = verifySignedPayload<{ uid: string; exp: number }>(raw);
+    if (parsed && parsed.uid && parsed.exp > Date.now()) {
+      return { uid: parsed.uid, isGuest: true };
+    }
+    return null;
+  }
+
+  // 2. Verify Firebase ID token
+  if (firebaseProjectId) {
+    try {
+      const decoded = await getAdminAuth().verifyIdToken(token);
+      return {
+        uid: decoded.uid,
+        isGuest: decoded.firebase?.sign_in_provider === 'anonymous',
+        email: decoded.email,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+async function authenticateRawToken(token: string): Promise<VerifiedIdentity | null> {
+  return authenticateBearer(`Bearer ${token}`);
+}
+
+// ============================================================================
+// Authoritative Server State (In-Memory Real-Time Coordinator)
+// ============================================================================
+interface MatchHistoryRecord {
+  matchId: string;
+  playerId: string;
+  opponentName: string;
+  opponentAvatar: string;
+  result: 'win' | 'loss';
+  shots: number;
+  duration: number;
+  xpEarned: number;
+  coinsEarned: number;
+  ratingDelta: number;
+  createdAt: string;
+}
+
+interface TransactionRecord {
+  transactionId: string;
+  userId: string;
+  amount: number;
+  type: 'daily_reward' | 'match_reward' | 'match_entry' | 'shop_purchase' | 'starter_bonus';
+  referenceId: string;
+  createdAt: string;
+}
+
+interface FriendRecord {
+  id: string;
+  userId: string;
+  friendId: string;
+  status: 'pending' | 'accepted';
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PrivateRoomState {
+  roomId: string;
+  roomCode: string;
+  hostId: string;
+  guestId: string | null;
+  participants: string[];
+  matchFormat: MatchFormat;
+  entryFee: number;
+  gameVariant: GameVariant;
+  status: 'waiting' | 'playing' | 'finished' | 'cancelled';
+  createdAt: number;
+  expiresAt: number;
+  matchId: string | null;
+}
+
+interface QueueEntry {
+  uid: string;
+  mode: 'quick_match' | 'online_ranked';
+  entryFee: number;
+  rating: number;
+  joinedAt: number;
+}
+
+interface MatchParticipant {
+  uid: string;
+  username: string;
+  avatar: string;
+  frame: string;
+  level: number;
+  rating: number;
+  equippedCue: string;
+  equippedTable: string;
+  equippedEffect: string;
+  connected: boolean;
+  reconnectToken: string;
+  isBot?: boolean;
+}
+
+interface AuthoritativeMatch {
+  matchId: string;
+  roomId: string | null;
+  gameMode: 'quick_match' | 'private_room' | 'online_ranked';
+  matchFormat: MatchFormat;
+  entryFee: number;
+  playerA: MatchParticipant;
+  playerB: MatchParticipant;
+  playerA2?: MatchParticipant;
+  playerB2?: MatchParticipant;
+  seats: MatchParticipant[];
+  balls: BallState[];
+  rules: MatchRulesState;
+  seq: number;
+  simulating: boolean;
+  simTimer: NodeJS.Timeout | null;
+  aiTimer: NodeJS.Timeout | null;
+  telemetry: ShotTelemetry;
+  startedAt: number;
+  lastActivityAt: number;
+  disconnectTimers: Map<string, NodeJS.Timeout>;
+  rematchVotes: Set<string>;
+  lastChatAt: Map<string, number>;
+}
+
+const profiles = new Map<string, UserProfile>();
+const weeklyRatings = new Map<string, number>();
+const friendRecords = new Map<string, FriendRecord>();
+const matchHistoryStore = new Map<string, MatchHistoryRecord[]>();
+const transactionStore = new Map<string, TransactionRecord[]>();
+const activeSockets = new Map<string, Set<WebSocket>>();
+const roomsByCode = new Map<string, PrivateRoomState>();
+const roomsById = new Map<string, PrivateRoomState>();
+const matchmakingQueue: QueueEntry[] = [];
+const activeMatches = new Map<string, AuthoritativeMatch>();
+const userMatchIndex = new Map<string, string>(); // uid -> matchId
+
+function sanitizeUsername(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9_ .-]/g, '').trim().slice(0, 24);
+  return cleaned.length >= 2 ? cleaned : `Player_${crypto.randomInt(1000, 9999)}`;
+}
+
+function createDefaultProfile(uid: string, username?: string): UserProfile {
+  const now = new Date().toISOString();
+  const shortTag = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6).padEnd(6, 'X');
+  return {
+    uid,
+    playerId: `ZB-${shortTag}`,
+    username: sanitizeUsername(username || `Cueist_${shortTag.slice(0, 4)}`),
+    avatar: 'avatar_ace',
+    frame: 'frame_bronze',
+    equippedCue: 'cue_basic',
+    equippedTable: 'table_emerald',
+    equippedEffect: 'effect_classic',
+    ownedItems: [...DEFAULT_FREE_OWNED_ITEMS],
+    level: 1,
+    xp: 0,
+    coins: 15000,
+    rating: 1000,
+    wins: 0,
+    losses: 0,
+    matches: 0,
+    dailyStreak: 0,
+    lastDailyClaim: '',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function getOrCreateProfile(uid: string, preferredName?: string): UserProfile {
+  let profile = profiles.get(uid);
+  if (!profile) {
+    profile = createDefaultProfile(uid, preferredName);
+    profiles.set(uid, profile);
+    weeklyRatings.set(uid, 0);
+  }
+  return profile;
+}
+
+function recordTransaction(
+  userId: string,
+  amount: number,
+  type: TransactionRecord['type'],
+  referenceId: string,
+): TransactionRecord {
+  const tx: TransactionRecord = {
+    transactionId: `tx_${crypto.randomBytes(6).toString('hex')}`,
+    userId,
+    amount,
+    type,
+    referenceId,
+    createdAt: new Date().toISOString(),
+  };
+  const list = transactionStore.get(userId) || [];
+  list.unshift(tx);
+  transactionStore.set(userId, list.slice(0, 100));
+  return tx;
+}
+
+function sendToUser(uid: string, message: object): void {
+  const sockets = activeSockets.get(uid);
+  if (!sockets) return;
+  const raw = JSON.stringify(message);
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    }
+  }
+}
+
+function isUserOnline(uid: string): boolean {
+  const sockets = activeSockets.get(uid);
+  if (!sockets || sockets.size === 0) return false;
+  for (const ws of sockets) {
+    if (ws.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
+function broadcastPresenceToFriends(uid: string, online: boolean): void {
+  for (const fr of friendRecords.values()) {
+    if (fr.status !== 'accepted') continue;
+    const other = fr.userId === uid ? fr.friendId : fr.friendId === uid ? fr.userId : null;
+    if (other && isUserOnline(other)) {
+      sendToUser(other, { type: 'friend:presence', uid, online });
+    }
+  }
+}
+
+function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    if (!roomsByCode.has(code)) return code;
+  }
+  return crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+
+function serializeRoomUser(uid: string) {
+  const u = profiles.get(uid);
+  if (!u) return null;
+  return {
+    uid: u.uid,
+    username: u.username,
+    avatar: u.avatar,
+    frame: u.frame,
+    level: u.level,
+    rating: u.rating,
+    online: isUserOnline(u.uid),
+  };
+}
+
+function serializeRoom(room: PrivateRoomState) {
+  const maxSeats = room.matchFormat === '2v2' ? 4 : 2;
+  const host = serializeRoomUser(room.hostId);
+  const guest = room.guestId ? serializeRoomUser(room.guestId) : null;
+  const seats = Array.from({ length: maxSeats }, (_, i) => {
+    const uid = room.participants[i];
+    return uid ? serializeRoomUser(uid) : null;
+  });
+  return {
+    roomId: room.roomId,
+    roomCode: room.roomCode,
+    hostId: room.hostId,
+    guestId: room.guestId,
+    participants: room.participants,
+    seats,
+    matchFormat: room.matchFormat,
+    entryFee: room.entryFee,
+    gameVariant: room.gameVariant,
+    status: room.status,
+    expiresAt: room.expiresAt,
+    matchId: room.matchId,
+    host,
+    guest,
+  };
+}
+
+function findActiveWaitingRoomForUser(uid: string): PrivateRoomState | null {
+  const now = Date.now();
+  for (const room of roomsById.values()) {
+    if (
+      room.status === 'waiting' &&
+      room.expiresAt > now &&
+      (room.hostId === uid || room.guestId === uid || room.participants.includes(uid))
+    ) {
+      return room;
+    }
+  }
+  return null;
+}
+
+function createPrivateRoomForUser(
+  uid: string,
+  rawEntryFee: unknown,
+  rawGameVariant?: unknown,
+  rawMatchFormat?: unknown,
+) {
+  const fee = sanitizeEntryFee(rawEntryFee);
+  const gameVariant: GameVariant = rawGameVariant === '9ball' ? '9ball' : '8ball';
+  const matchFormat: MatchFormat = rawMatchFormat === '2v2' ? '2v2' : '1v1';
+  const profile = getOrCreateProfile(uid);
+  if (profile.coins < fee) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'INSUFFICIENT_COINS',
+      error: 'Insufficient coins for selected table stake.',
+    };
+  }
+
+  // Clean up any previous empty waiting room hosted by this user
+  for (const [oldId, oldRoom] of roomsById.entries()) {
+    if (oldRoom.hostId === uid && oldRoom.status === 'waiting' && oldRoom.participants.length <= 1) {
+      oldRoom.status = 'cancelled';
+      roomsByCode.delete(oldRoom.roomCode);
+      roomsById.delete(oldId);
+    }
+  }
+
+  const roomId = `room_${crypto.randomBytes(6).toString('hex')}`;
+  const roomCode = generateRoomCode();
+  const now = Date.now();
+  const room: PrivateRoomState = {
+    roomId,
+    roomCode,
+    hostId: uid,
+    guestId: null,
+    participants: [uid],
+    matchFormat,
+    entryFee: fee,
+    gameVariant,
+    status: 'waiting',
+    createdAt: now,
+    expiresAt: now + 1000 * 60 * 30,
+    matchId: null,
+  };
+  roomsById.set(roomId, room);
+  roomsByCode.set(roomCode, room);
+
+  const serialized = serializeRoom(room);
+  sendToUser(uid, { type: 'room:created', room: serialized });
+  return { ok: true as const, room: serialized };
+}
+
+function joinPrivateRoomByCode(uid: string, rawCodeInput: unknown) {
+  const code = typeof rawCodeInput === 'string' ? extractRoomCode(rawCodeInput) : '';
+  const room = code.length === 6 ? roomsByCode.get(code) : undefined;
+  if (!room || room.expiresAt < Date.now() || room.status === 'cancelled' || room.status === 'finished') {
+    return {
+      ok: false as const,
+      status: 404,
+      code: 'INVALID_CODE',
+      error: 'Invalid Room Code',
+    };
+  }
+  if (room.participants.includes(uid)) {
+    const serialized = serializeRoom(room);
+    sendToUser(uid, { type: 'room:updated', room: serialized });
+    return { ok: true as const, room: serialized };
+  }
+  const maxSeats = room.matchFormat === '2v2' ? 4 : 2;
+  if (room.participants.length >= maxSeats) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'ROOM_FULL',
+      error: 'Room Is Full',
+    };
+  }
+  if (room.status !== 'waiting') {
+    return {
+      ok: false as const,
+      status: 409,
+      code: 'IN_PROGRESS',
+      error: 'Match already in progress',
+    };
+  }
+  const profile = getOrCreateProfile(uid);
+  if (profile.coins < room.entryFee) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'INSUFFICIENT_COINS',
+      error: 'Insufficient coins for this room stake.',
+    };
+  }
+
+  room.participants.push(uid);
+  if (!room.guestId) room.guestId = uid;
+  const serialized = serializeRoom(room);
+  const payload = { type: 'room:updated', room: serialized };
+  for (const pUid of room.participants) {
+    sendToUser(pUid, payload);
+  }
+  return { ok: true as const, room: serialized };
+}
+
+function leavePrivateRoomForUser(uid: string, roomId: string) {
+  const room = roomsById.get(roomId);
+  if (!room) return false;
+
+  if (room.hostId !== uid && room.participants.includes(uid)) {
+    room.participants = room.participants.filter((id) => id !== uid);
+    room.guestId = room.participants[1] ?? null;
+    const serialized = serializeRoom(room);
+    for (const pUid of room.participants) {
+      sendToUser(pUid, { type: 'room:updated', room: serialized });
+    }
+    sendToUser(uid, { type: 'room:left', roomId });
+    return true;
+  }
+  if (room.hostId === uid) {
+    room.participants = room.participants.filter((id) => id !== uid);
+    if (room.participants.length > 0 && room.status === 'waiting') {
+      const newHost = room.participants[0];
+      room.hostId = newHost;
+      room.guestId = room.participants[1] ?? null;
+      const serialized = serializeRoom(room);
+      for (const pUid of room.participants) {
+        sendToUser(pUid, {
+          type: 'room:updated',
+          room: serialized,
+          notice: pUid === newHost ? 'Host left. You are now the Room Host.' : undefined,
+        });
+      }
+    } else {
+      room.status = 'cancelled';
+      roomsByCode.delete(room.roomCode);
+      roomsById.delete(room.roomId);
+    }
+    sendToUser(uid, { type: 'room:left', roomId });
+    return true;
+  }
+  return false;
+}
+
+function startPrivateRoomMatch(uid: string, roomId: string) {
+  const room = roomsById.get(roomId);
+  const minPlayers = room?.matchFormat === '2v2' ? 2 : 2;
+  if (!room || room.hostId !== uid || room.status !== 'waiting' || room.participants.length < minPlayers) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: 'NOT_READY',
+      error: 'Waiting for opponent to join before starting.',
+    };
+  }
+  const humanUids = room.participants.slice(0, room.matchFormat === '2v2' ? 4 : 2);
+  for (const hUid of humanUids) {
+    if (getOrCreateProfile(hUid).coins < room.entryFee) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'INSUFFICIENT_COINS',
+        error: 'One player has insufficient coins for this stake.',
+      };
+    }
+  }
+  if (room.entryFee > 0) {
+    for (const hUid of humanUids) {
+      const p = getOrCreateProfile(hUid);
+      p.coins -= room.entryFee;
+      recordTransaction(p.uid, -room.entryFee, 'match_entry', room.roomId);
+    }
+  }
+
+  room.status = 'playing';
+  const seatsUids: string[] =
+    room.matchFormat === '2v2'
+      ? [
+          humanUids[0],
+          humanUids[1] || 'ai_opponent_1',
+          humanUids[2] || 'ai_partner',
+          humanUids[3] || 'ai_opponent_2',
+        ]
+      : [humanUids[0], humanUids[1]];
+
+  const match = createAuthoritativeMatch(
+    seatsUids[0],
+    seatsUids[1],
+    'private_room',
+    room.entryFee,
+    room.roomId,
+    room.gameVariant,
+    room.matchFormat,
+    seatsUids[2],
+    seatsUids[3],
+  );
+  room.matchId = match.matchId;
+
+  for (const hUid of humanUids) {
+    sendToUser(hUid, { type: 'match:started', match: serializeMatchState(match, hUid) });
+  }
+  return { ok: true as const, match: serializeMatchState(match, room.hostId) };
+}
+
+function serializeParticipantPublic(p: MatchParticipant) {
+  return {
+    uid: p.uid,
+    username: p.username,
+    avatar: p.avatar,
+    frame: p.frame,
+    level: p.level,
+    rating: p.rating,
+    equippedCue: p.equippedCue,
+    equippedTable: p.equippedTable,
+    equippedEffect: p.equippedEffect,
+    connected: p.connected,
+    ...(p.isBot ? { isBot: true } : {}),
+  };
+}
+
+function getSeatIndexForUid(match: AuthoritativeMatch, uid: string): number {
+  return match.seats.findIndex((s) => s.uid === uid);
+}
+
+function serializeMatchState(match: AuthoritativeMatch, viewerUid: string) {
+  const seatIdx = getSeatIndexForUid(match, viewerUid);
+  const slot: PlayerSlot = seatIdx === 0 || seatIdx === 2 ? 'A' : 'B';
+  const participant = seatIdx >= 0 ? match.seats[seatIdx] : match.playerA;
+  return {
+    matchId: match.matchId,
+    roomId: match.roomId,
+    gameMode: match.gameMode,
+    matchFormat: match.matchFormat,
+    entryFee: match.entryFee,
+    yourSlot: slot,
+    yourSeatIndex: seatIdx >= 0 ? seatIdx : 0,
+    reconnectToken: participant.reconnectToken,
+    seq: match.seq,
+    simulating: match.simulating,
+    balls: match.balls,
+    rules: match.rules,
+    playerA: serializeParticipantPublic(match.playerA),
+    playerB: serializeParticipantPublic(match.playerB),
+    ...(match.playerA2 ? { playerA2: serializeParticipantPublic(match.playerA2) } : {}),
+    ...(match.playerB2 ? { playerB2: serializeParticipantPublic(match.playerB2) } : {}),
+  };
+}
+
+function toMatchParticipant(uid: string): MatchParticipant {
+  if (uid === 'ai_partner') {
+    return {
+      uid,
+      username: 'Ally AI (Pro)',
+      avatar: 'avatar_royale',
+      frame: 'frame_emerald_gold',
+      level: 14,
+      rating: 1240,
+      equippedCue: 'cue_gold',
+      equippedTable: 'table_emerald',
+      equippedEffect: 'effect_gold_spark',
+      connected: true,
+      reconnectToken: 'bot',
+      isBot: true,
+    };
+  }
+  if (uid === 'ai_opponent_1' || uid === 'ai_opponent_2') {
+    return {
+      uid,
+      username: uid === 'ai_opponent_1' ? 'Zenn AI I' : 'Zenn AI II',
+      avatar: uid === 'ai_opponent_1' ? 'avatar_shark' : 'avatar_master',
+      frame: 'frame_obsidian',
+      level: 15,
+      rating: 1260,
+      equippedCue: 'cue_carbon',
+      equippedTable: 'table_emerald',
+      equippedEffect: 'effect_emerald_trail',
+      connected: true,
+      reconnectToken: 'bot',
+      isBot: true,
+    };
+  }
+  const p = getOrCreateProfile(uid);
+  return {
+    uid: p.uid,
+    username: p.username,
+    avatar: p.avatar,
+    frame: p.frame,
+    level: p.level,
+    rating: p.rating,
+    equippedCue: p.equippedCue,
+    equippedTable: p.equippedTable,
+    equippedEffect: p.equippedEffect,
+    connected: isUserOnline(p.uid),
+    reconnectToken: crypto.randomBytes(16).toString('hex'),
+  };
+}
+
+function broadcastToMatch(match: AuthoritativeMatch, payload: object, excludeUid?: string): void {
+  for (const s of match.seats) {
+    if (s.isBot || s.uid === excludeUid) continue;
+    sendToUser(s.uid, payload);
+  }
+}
+
+function runServerPhysicsAndResolve(match: AuthoritativeMatch, shooterCueId: string, shot: ShotInput, shooterSlot: PlayerSlot): void {
+  if (!applyCueShot(match.balls, shot, match.rules.headstringOnly, getCueStats(shooterCueId))) {
+    return;
+  }
+
+  match.seq += 1;
+  match.simulating = true;
+  match.lastActivityAt = Date.now();
+  match.telemetry = {
+    firstContactBallId: null,
+    pocketedBallIds: [],
+    railContactAfterFirstHit: false,
+    cushionHitCount: 0,
+  };
+
+  broadcastToMatch(match, {
+    type: 'match:shot_accepted',
+    matchId: match.matchId,
+    seq: match.seq,
+    shooterSlot,
+    shot,
+  });
+
+  let frameCounter = 0;
+  match.simTimer = setInterval(() => {
+    const events = stepPhysicsFrame(match.balls, match.telemetry, PHYSICS_PARAMS.fixedDt);
+    frameCounter += 1;
+
+    if (frameCounter % 6 === 0 || events.some((e) => e.type === 'pocket')) {
+      broadcastToMatch(match, {
+        type: 'match:snapshot',
+        matchId: match.matchId,
+        seq: match.seq,
+        balls: cloneBalls(match.balls),
+        events,
+      });
+    }
+
+    if (!areBallsMoving(match.balls) || frameCounter > 60 * 18) {
+      if (match.simTimer) {
+        clearInterval(match.simTimer);
+        match.simTimer = null;
+      }
+      match.simulating = false;
+      const nextRules = evaluateShotOutcome(match.rules, match.telemetry, match.balls);
+      match.rules = nextRules;
+      match.seq += 1;
+
+      const cue = match.balls.find((b) => b.id === 0);
+      if (cue && cue.pocketed && nextRules.phase !== 'gameover') {
+        const safe = findSafeCueBallSpot(match.balls, nextRules.headstringOnly);
+        cue.x = safe.x;
+        cue.y = safe.y;
+        cue.vx = 0;
+        cue.vy = 0;
+        cue.pocketed = false;
+        cue.pocketAnimProgress = 0;
+        cue.pocketedInPocketId = null;
+      }
+
+      if (nextRules.phase === 'gameover' && nextRules.winner) {
+        finalizeMatch(match, nextRules.winner, nextRules.winReason || 'Match finished');
+      } else {
+        broadcastToMatch(match, {
+          type: 'match:turn_resolved',
+          matchId: match.matchId,
+          seq: match.seq,
+          balls: match.balls,
+          rules: match.rules,
+        });
+        scheduleServerAiTurnIfNeeded(match);
+      }
+    }
+  }, 16);
+}
+
+function scheduleServerAiTurnIfNeeded(match: AuthoritativeMatch): void {
+  if (match.aiTimer) {
+    clearTimeout(match.aiTimer);
+    match.aiTimer = null;
+  }
+  if (match.rules.phase === 'gameover' || match.simulating) return;
+  const seatIdx = match.rules.activeSeatIndex ?? (match.rules.currentTurn === 'A' ? 0 : 1);
+  const activeActor = match.seats[seatIdx];
+  if (!activeActor || !activeActor.isBot) return;
+
+  match.aiTimer = setTimeout(() => {
+    match.aiTimer = null;
+    if (match.rules.phase === 'gameover' || match.simulating) return;
+
+    let cuePos: { x: number; y: number } | undefined;
+    if (match.rules.ballInHand) {
+      cuePos = chooseAiCueBallPlacement(match.balls, match.rules, 'pro');
+      const cue = match.balls.find((b) => b.id === 0);
+      if (cue) {
+        cue.x = cuePos.x;
+        cue.y = cuePos.y;
+        cue.pocketed = false;
+        cue.pocketAnimProgress = 0;
+        match.seq += 1;
+        broadcastToMatch(match, { type: 'match:cue_placed', matchId: match.matchId, x: cuePos.x, y: cuePos.y, seq: match.seq });
+      }
+    }
+
+    const aiShot = computeAiShot(match.balls, match.rules, 'pro');
+    const shot: ShotInput = {
+      ...aiShot,
+      cueBallPos: cuePos,
+      seq: match.seq + 1,
+      cueId: activeActor.equippedCue,
+    };
+    runServerPhysicsAndResolve(match, activeActor.equippedCue, shot, seatIdx % 2 === 0 ? 'A' : 'B');
+  }, 320);
+}
+
+function createAuthoritativeMatch(
+  uidA: string,
+  uidB: string,
+  gameMode: AuthoritativeMatch['gameMode'],
+  entryFee: number,
+  roomId: string | null = null,
+  gameVariant: GameVariant = '8ball',
+  matchFormat: MatchFormat = '1v1',
+  uidA2?: string,
+  uidB2?: string,
+): AuthoritativeMatch {
+  const playerA = toMatchParticipant(uidA);
+  const playerB = toMatchParticipant(uidB);
+  const playerA2 = matchFormat === '2v2' && uidA2 ? toMatchParticipant(uidA2) : undefined;
+  const playerB2 = matchFormat === '2v2' && uidB2 ? toMatchParticipant(uidB2) : undefined;
+  const seats = [playerA, playerB, ...(playerA2 ? [playerA2] : []), ...(playerB2 ? [playerB2] : [])];
+
+  const matchId = `m_${crypto.randomBytes(8).toString('hex')}`;
+  const match: AuthoritativeMatch = {
+    matchId,
+    roomId,
+    gameMode,
+    matchFormat,
+    entryFee,
+    playerA,
+    playerB,
+    playerA2,
+    playerB2,
+    seats,
+    balls: createRackForVariant(gameVariant),
+    rules: createInitialRulesState('A', gameVariant, matchFormat),
+    seq: 1,
+    simulating: false,
+    simTimer: null,
+    aiTimer: null,
+    telemetry: {
+      firstContactBallId: null,
+      pocketedBallIds: [],
+      railContactAfterFirstHit: false,
+      cushionHitCount: 0,
+    },
+    startedAt: Date.now(),
+    lastActivityAt: Date.now(),
+    disconnectTimers: new Map(),
+    rematchVotes: new Set(),
+    lastChatAt: new Map(),
+  };
+
+  activeMatches.set(matchId, match);
+  for (const s of seats) {
+    if (!s.isBot) userMatchIndex.set(s.uid, matchId);
+  }
+  return match;
+}
+
+function finalizeMatch(match: AuthoritativeMatch, winnerSlot: PlayerSlot, winReason: string): void {
+  if (match.simTimer) {
+    clearInterval(match.simTimer);
+    match.simTimer = null;
+  }
+  if (match.aiTimer) {
+    clearTimeout(match.aiTimer);
+    match.aiTimer = null;
+  }
+  match.simulating = false;
+  for (const t of match.disconnectTimers.values()) clearTimeout(t);
+  match.disconnectTimers.clear();
+
+  match.rules.phase = 'gameover';
+  match.rules.winner = winnerSlot;
+  match.rules.winReason = winReason;
+
+  const duration = Math.max(1, Math.round((Date.now() - match.startedAt) / 1000));
+  const pA = getOrCreateProfile(match.playerA.uid);
+  const pB = getOrCreateProfile(match.playerB.uid);
+
+  const aWon = winnerSlot === 'A';
+  const deltaA = calculateEloDelta(pA.rating, pB.rating, aWon);
+  const deltaB = calculateEloDelta(pB.rating, pA.rating, !aWon);
+
+  const rewA = computeMatchRewards(aWon, match.entryFee, match.rules.shotCountA);
+  const rewB = computeMatchRewards(!aWon, match.entryFee, match.rules.shotCountB);
+
+  const settleSeat = (seat: MatchParticipant, won: boolean, rew: ReturnType<typeof computeMatchRewards>, delta: number, oppName: string, oppAvatar: string, shots: number) => {
+    if (seat.isBot) return null;
+    const p = getOrCreateProfile(seat.uid);
+    const prog = applyXpProgress(p.level, p.xp, rew.xpEarned);
+    p.level = prog.level;
+    p.xp = prog.xp;
+    p.coins += rew.coinsEarned;
+    p.rating = Math.max(100, p.rating + delta);
+    p.matches += 1;
+    if (won) p.wins += 1;
+    else p.losses += 1;
+    p.updatedAt = new Date().toISOString();
+    weeklyRatings.set(p.uid, (weeklyRatings.get(p.uid) || 0) + delta);
+    if (rew.coinsEarned > 0) recordTransaction(p.uid, rew.coinsEarned, 'match_reward', match.matchId);
+
+    const hist: MatchHistoryRecord = {
+      matchId: match.matchId,
+      playerId: p.uid,
+      opponentName: oppName,
+      opponentAvatar: oppAvatar,
+      result: won ? 'win' : 'loss',
+      shots,
+      duration,
+      xpEarned: rew.xpEarned,
+      coinsEarned: rew.coinsEarned,
+      ratingDelta: delta,
+      createdAt: new Date().toISOString(),
+    };
+    const list = matchHistoryStore.get(p.uid) || [];
+    list.unshift(hist);
+    matchHistoryStore.set(p.uid, list.slice(0, 50));
+    return p;
+  };
+
+  const settledA = settleSeat(match.playerA, aWon, rewA, deltaA, pB.username, pB.avatar, match.rules.shotCountA) || pA;
+  const settledB = settleSeat(match.playerB, !aWon, rewB, deltaB, pA.username, pA.avatar, match.rules.shotCountB) || pB;
+  if (match.playerA2) settleSeat(match.playerA2, aWon, rewA, deltaA, pB.username, pB.avatar, match.rules.shotCountA);
+  if (match.playerB2) settleSeat(match.playerB2, !aWon, rewB, deltaB, pA.username, pA.avatar, match.rules.shotCountB);
+
+  if (match.roomId) {
+    const room = roomsById.get(match.roomId);
+    if (room) room.status = 'finished';
+  }
+
+  const endPayload = {
+    type: 'match:ended',
+    matchId: match.matchId,
+    winnerSlot,
+    winReason,
+    duration,
+    rules: match.rules,
+    balls: match.balls,
+    rewards: {
+      A: { xpEarned: rewA.xpEarned, coinsEarned: rewA.coinsEarned, ratingDelta: deltaA, profile: settledA },
+      B: { xpEarned: rewB.xpEarned, coinsEarned: rewB.coinsEarned, ratingDelta: deltaB, profile: settledB },
+    },
+  };
+
+  broadcastToMatch(match, endPayload);
+}
+
+// ============================================================================
+// Matchmaking Ticker (pairs real online users only — zero fake bots)
+// ============================================================================
+setInterval(() => {
+  // Prune disconnected users from queue
+  for (let i = matchmakingQueue.length - 1; i >= 0; i--) {
+    if (!isUserOnline(matchmakingQueue[i].uid)) {
+      matchmakingQueue.splice(i, 1);
+    }
+  }
+
+  // Pair compatible players by mode, entryFee, and Elo window
+  const now = Date.now();
+  for (let i = 0; i < matchmakingQueue.length; i++) {
+    const a = matchmakingQueue[i];
+    if (!a) continue;
+    const waitSecA = (now - a.joinedAt) / 1000;
+    const windowA = 200 + waitSecA * 35;
+
+    for (let j = i + 1; j < matchmakingQueue.length; j++) {
+      const b = matchmakingQueue[j];
+      if (!b) continue;
+      if (a.uid === b.uid) continue;
+      if (a.mode !== b.mode || a.entryFee !== b.entryFee) continue;
+
+      const diff = Math.abs(a.rating - b.rating);
+      const waitSecB = (now - b.joinedAt) / 1000;
+      const maxWindow = Math.max(windowA, 200 + waitSecB * 35);
+
+      if (diff <= maxWindow) {
+        const pA = getOrCreateProfile(a.uid);
+        const pB = getOrCreateProfile(b.uid);
+        if (pA.coins < a.entryFee || pB.coins < b.entryFee) continue;
+
+        matchmakingQueue.splice(j, 1);
+        matchmakingQueue.splice(i, 1);
+
+        if (a.entryFee > 0) {
+          pA.coins -= a.entryFee;
+          pB.coins -= b.entryFee;
+          recordTransaction(pA.uid, -a.entryFee, 'match_entry', 'queue_match');
+          recordTransaction(pB.uid, -b.entryFee, 'match_entry', 'queue_match');
+        }
+
+        const match = createAuthoritativeMatch(pA.uid, pB.uid, a.mode, a.entryFee);
+        sendToUser(pA.uid, {
+          type: 'queue:matched',
+          match: serializeMatchState(match, pA.uid),
+        });
+        sendToUser(pB.uid, {
+          type: 'queue:matched',
+          match: serializeMatchState(match, pB.uid),
+        });
+        i--;
+        break;
+      }
+    }
+  }
+}, 800);
+
+// Prune expired rooms every minute
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, room] of roomsById.entries()) {
+    if (room.status === 'waiting' && room.expiresAt < now) {
+      room.status = 'cancelled';
+      roomsByCode.delete(room.roomCode);
+      roomsById.delete(id);
+    }
+  }
+}, 60_000);
+
+// ============================================================================
+// Express App & HTTP/WebSocket Server
+// ============================================================================
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    const now = Date.now();
+    let openRoomsCount = 0;
+    for (const r of roomsById.values()) {
+      const cap = r.matchFormat === '2v2' ? 4 : 2;
+      if (r.status === 'waiting' && r.expiresAt > now && r.participants.length < cap) {
+        openRoomsCount += 1;
+      }
+    }
+    res.json({
+      ok: true,
+      onlinePlayers: activeSockets.size,
+      activeMatches: activeMatches.size,
+      openRoomsCount,
+      queuedPlayers: matchmakingQueue.length,
+      firebaseConfigured: Boolean(firebaseProjectId),
+    });
+  });
+
+  // Guest Login (signed server token, optionally preserves prior username)
+  app.post('/api/auth/guest', (req, res) => {
+    const rawName = typeof req.body?.username === 'string' ? req.body.username : '';
+    const uid = `guest_${crypto.randomBytes(8).toString('hex')}`;
+    const profile = createDefaultProfile(uid, rawName || `Guest_${crypto.randomInt(1000, 9999)}`);
+    profiles.set(uid, profile);
+    weeklyRatings.set(uid, 0);
+    recordTransaction(uid, 15000, 'starter_bonus', 'guest_welcome');
+
+    const exp = Date.now() + 1000 * 60 * 60 * 24 * 7;
+    const token = `guest_${signPayload({ uid, exp })}`;
+    res.json({ token, profile });
+  });
+
+  // Sync Firebase profile with authoritative coordinator
+  app.post('/api/profile/sync', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const incoming = req.body as Partial<UserProfile>;
+    const existing = profiles.get(identity.uid);
+    if (!existing) {
+      const fresh = createDefaultProfile(identity.uid, typeof incoming.username === 'string' ? incoming.username : undefined);
+      if (typeof incoming.avatar === 'string' && incoming.avatar.length <= 64) fresh.avatar = incoming.avatar;
+      if (typeof incoming.frame === 'string' && incoming.frame.length <= 64) fresh.frame = incoming.frame;
+      if (typeof incoming.equippedCue === 'string' && incoming.equippedCue.length <= 64) fresh.equippedCue = incoming.equippedCue;
+      if (typeof incoming.equippedTable === 'string' && incoming.equippedTable.length <= 64) fresh.equippedTable = incoming.equippedTable;
+      if (typeof incoming.equippedEffect === 'string' && incoming.equippedEffect.length <= 64) fresh.equippedEffect = incoming.equippedEffect;
+      if (Array.isArray(incoming.ownedItems)) {
+        const validIds = new Set(SHOP_CATALOG.map((i) => i.id));
+        const filtered = incoming.ownedItems.filter((id): id is string => typeof id === 'string' && validIds.has(id));
+        if (filtered.length > 0) fresh.ownedItems = Array.from(new Set([...fresh.ownedItems, ...filtered]));
+      }
+      if (typeof incoming.coins === 'number' && Number.isFinite(incoming.coins) && incoming.coins >= 0 && incoming.coins <= 1000000) {
+        fresh.coins = Math.floor(incoming.coins);
+      }
+      if (typeof incoming.rating === 'number' && Number.isFinite(incoming.rating) && incoming.rating >= 100 && incoming.rating <= 4000) {
+        fresh.rating = Math.floor(incoming.rating);
+      }
+      if (typeof incoming.level === 'number' && Number.isFinite(incoming.level) && incoming.level >= 1 && incoming.level <= 500) {
+        fresh.level = Math.floor(incoming.level);
+      }
+      if (typeof incoming.xp === 'number' && Number.isFinite(incoming.xp) && incoming.xp >= 0) {
+        fresh.xp = Math.floor(incoming.xp);
+      }
+      if (typeof incoming.wins === 'number' && Number.isFinite(incoming.wins) && incoming.wins >= 0) {
+        fresh.wins = Math.floor(incoming.wins);
+      }
+      if (typeof incoming.losses === 'number' && Number.isFinite(incoming.losses) && incoming.losses >= 0) {
+        fresh.losses = Math.floor(incoming.losses);
+      }
+      if (typeof incoming.matches === 'number' && Number.isFinite(incoming.matches) && incoming.matches >= 0) {
+        fresh.matches = Math.floor(incoming.matches);
+      }
+      profiles.set(identity.uid, fresh);
+      res.json({ profile: fresh });
+      return;
+    }
+
+    // Update safe cosmetic/profile fields only (never trust client coins/wins/rating over existing server profile)
+    const ownsOrFree = (itemId: string) =>
+      existing.ownedItems.includes(itemId) || DEFAULT_FREE_OWNED_ITEMS.includes(itemId);
+
+    if (typeof incoming.username === 'string' && incoming.username.trim().length >= 2) {
+      existing.username = sanitizeUsername(incoming.username);
+    }
+    if (typeof incoming.avatar === 'string' && ownsOrFree(incoming.avatar)) {
+      existing.avatar = incoming.avatar;
+    }
+    if (typeof incoming.frame === 'string' && ownsOrFree(incoming.frame)) {
+      existing.frame = incoming.frame;
+    }
+    if (typeof incoming.equippedCue === 'string' && ownsOrFree(incoming.equippedCue)) {
+      existing.equippedCue = incoming.equippedCue;
+    }
+    if (typeof incoming.equippedTable === 'string' && ownsOrFree(incoming.equippedTable)) {
+      existing.equippedTable = incoming.equippedTable;
+    }
+    if (typeof incoming.equippedEffect === 'string' && ownsOrFree(incoming.equippedEffect)) {
+      existing.equippedEffect = incoming.equippedEffect;
+    }
+    existing.updatedAt = new Date().toISOString();
+    res.json({ profile: existing });
+  });
+
+  // Leaderboard
+  app.get('/api/leaderboard', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    const scope = typeof req.query.scope === 'string' ? req.query.scope : 'global';
+
+    let list = Array.from(profiles.values());
+    if (scope === 'friends' && identity) {
+      const friendIds = new Set<string>([identity.uid]);
+      for (const fr of friendRecords.values()) {
+        if (fr.status === 'accepted') {
+          if (fr.userId === identity.uid) friendIds.add(fr.friendId);
+          if (fr.friendId === identity.uid) friendIds.add(fr.userId);
+        }
+      }
+      list = list.filter((p) => friendIds.has(p.uid));
+    }
+
+    const sorted = list
+      .map((p) => ({
+        uid: p.uid,
+        playerId: p.playerId,
+        username: p.username,
+        avatar: p.avatar,
+        frame: p.frame,
+        level: p.level,
+        rating: scope === 'weekly' ? 1000 + (weeklyRatings.get(p.uid) || 0) : p.rating,
+        wins: p.wins,
+        losses: p.losses,
+        matches: p.matches,
+        online: isUserOnline(p.uid),
+      }))
+      .sort((a, b) => b.rating - a.rating || b.wins - a.wins)
+      .slice(0, 50);
+
+    res.json({ scope, rankings: sorted });
+  });
+
+  // Search Players
+  app.get('/api/players/search', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const results = Array.from(profiles.values())
+      .filter((p) => {
+        if (p.uid === identity.uid) return false;
+        if (!q) return isUserOnline(p.uid);
+        return p.username.toLowerCase().includes(q) || p.playerId.toLowerCase().includes(q);
+      })
+      .slice(0, 20)
+      .map((p) => ({
+        uid: p.uid,
+        playerId: p.playerId,
+        username: p.username,
+        avatar: p.avatar,
+        frame: p.frame,
+        level: p.level,
+        rating: p.rating,
+        online: isUserOnline(p.uid),
+      }));
+
+    res.json({ players: results });
+  });
+
+  // Friends Endpoints
+  app.get('/api/friends', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const friends: Array<{
+      friendshipId: string;
+      status: 'pending' | 'accepted';
+      direction: 'incoming' | 'outgoing';
+      player: { uid: string; playerId: string; username: string; avatar: string; frame: string; level: number; rating: number; online: boolean };
+    }> = [];
+
+    for (const fr of friendRecords.values()) {
+      if (fr.userId !== identity.uid && fr.friendId !== identity.uid) continue;
+      const otherUid = fr.userId === identity.uid ? fr.friendId : fr.userId;
+      const p = profiles.get(otherUid);
+      if (!p) continue;
+      friends.push({
+        friendshipId: fr.id,
+        status: fr.status,
+        direction: fr.userId === identity.uid ? 'outgoing' : 'incoming',
+        player: {
+          uid: p.uid,
+          playerId: p.playerId,
+          username: p.username,
+          avatar: p.avatar,
+          frame: p.frame,
+          level: p.level,
+          rating: p.rating,
+          online: isUserOnline(p.uid),
+        },
+      });
+    }
+
+    res.json({ friends });
+  });
+
+  app.post('/api/friends/request', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const targetUid = typeof req.body?.friendId === 'string' ? req.body.friendId.trim() : '';
+    if (!targetUid || targetUid === identity.uid || !profiles.has(targetUid)) {
+      res.status(400).json({ error: 'Player not found.' });
+      return;
+    }
+
+    for (const fr of friendRecords.values()) {
+      if (
+        (fr.userId === identity.uid && fr.friendId === targetUid) ||
+        (fr.userId === targetUid && fr.friendId === identity.uid)
+      ) {
+        res.status(409).json({ error: 'Friend request already exists.' });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
+    const id = `fr_${crypto.randomBytes(6).toString('hex')}`;
+    const record: FriendRecord = {
+      id,
+      userId: identity.uid,
+      friendId: targetUid,
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    friendRecords.set(id, record);
+    const sender = getOrCreateProfile(identity.uid);
+    sendToUser(targetUid, {
+      type: 'friend:request_received',
+      from: { uid: sender.uid, username: sender.username, avatar: sender.avatar },
+    });
+    res.json({ friend: record });
+  });
+
+  app.post('/api/friends/respond', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const friendshipId = typeof req.body?.friendshipId === 'string' ? req.body.friendshipId : '';
+    const accept = Boolean(req.body?.accept);
+    const fr = friendRecords.get(friendshipId);
+    if (!fr || fr.friendId !== identity.uid || fr.status !== 'pending') {
+      res.status(404).json({ error: 'Friend request not found.' });
+      return;
+    }
+
+    if (accept) {
+      fr.status = 'accepted';
+      fr.updatedAt = new Date().toISOString();
+      sendToUser(fr.userId, { type: 'friend:accepted', by: identity.uid });
+      res.json({ friend: fr });
+    } else {
+      friendRecords.delete(friendshipId);
+      res.json({ removed: true });
+    }
+  });
+
+  app.post('/api/friends/remove', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const friendshipId = typeof req.body?.friendshipId === 'string' ? req.body.friendshipId : '';
+    const fr = friendRecords.get(friendshipId);
+    if (!fr || (fr.userId !== identity.uid && fr.friendId !== identity.uid)) {
+      res.status(404).json({ error: 'Friendship not found.' });
+      return;
+    }
+    friendRecords.delete(friendshipId);
+    res.json({ removed: true });
+  });
+
+  // Shop Purchase & Equip (Authoritative Balance & Ownership)
+  app.post('/api/shop/purchase', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId : '';
+    const item = SHOP_CATALOG.find((i) => i.id === itemId);
+    if (!item) {
+      res.status(400).json({ error: 'Invalid shop item.' });
+      return;
+    }
+    const profile = getOrCreateProfile(identity.uid);
+    if (profile.ownedItems.includes(item.id)) {
+      res.status(409).json({ error: 'Item already owned.' });
+      return;
+    }
+    if (profile.coins < item.price) {
+      res.status(400).json({ error: 'Insufficient coins.' });
+      return;
+    }
+
+    profile.coins -= item.price;
+    profile.ownedItems.push(item.id);
+    if (item.category === 'cue') profile.equippedCue = item.id;
+    else if (item.category === 'table') profile.equippedTable = item.id;
+    else if (item.category === 'avatar') profile.avatar = item.id;
+    else if (item.category === 'frame') profile.frame = item.id;
+    else if (item.category === 'effect') profile.equippedEffect = item.id;
+    profile.updatedAt = new Date().toISOString();
+
+    const tx = recordTransaction(profile.uid, -item.price, 'shop_purchase', item.id);
+    res.json({ profile, transaction: tx });
+  });
+
+  app.post('/api/shop/equip', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId : '';
+    const item = SHOP_CATALOG.find((i) => i.id === itemId);
+    const profile = getOrCreateProfile(identity.uid);
+    const owned = item ? profile.ownedItems.includes(item.id) || item.price === 0 : false;
+    if (!item || !owned) {
+      res.status(400).json({ error: 'Item not owned.' });
+      return;
+    }
+    if (!profile.ownedItems.includes(item.id)) {
+      profile.ownedItems.push(item.id);
+    }
+
+    if (item.category === 'cue') profile.equippedCue = item.id;
+    else if (item.category === 'table') profile.equippedTable = item.id;
+    else if (item.category === 'avatar') profile.avatar = item.id;
+    else if (item.category === 'frame') profile.frame = item.id;
+    else if (item.category === 'effect') profile.equippedEffect = item.id;
+    profile.updatedAt = new Date().toISOString();
+
+    const activeMId = userMatchIndex.get(identity.uid);
+    const activeM = activeMId ? activeMatches.get(activeMId) : undefined;
+    if (activeM && activeM.rules.phase !== 'gameover') {
+      const targetPart = activeM.playerA.uid === identity.uid ? activeM.playerA : activeM.playerB;
+      targetPart.equippedCue = profile.equippedCue;
+      targetPart.equippedTable = profile.equippedTable;
+      targetPart.equippedEffect = profile.equippedEffect;
+    }
+
+    res.json({ profile });
+  });
+
+  // Daily Reward Claim (Server Cooldown Guard)
+  app.post('/api/rewards/daily', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const profile = getOrCreateProfile(identity.uid);
+    const today = new Date().toISOString().slice(0, 10);
+    if (profile.lastDailyClaim === today) {
+      res.status(409).json({ error: 'Daily reward already claimed today.' });
+      return;
+    }
+
+    const nextStreak = (profile.dailyStreak % DAILY_REWARD_SCHEDULE.length) + 1;
+    const rewardCoins = DAILY_REWARD_SCHEDULE[nextStreak - 1];
+    profile.coins += rewardCoins;
+    profile.dailyStreak = nextStreak;
+    profile.lastDailyClaim = today;
+    profile.updatedAt = new Date().toISOString();
+
+    const tx = recordTransaction(profile.uid, rewardCoins, 'daily_reward', `day_${nextStreak}_${today}`);
+    res.json({ profile, rewardCoins, transaction: tx });
+  });
+
+  // Match History & Transactions
+  app.get('/api/history', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    res.json({
+      matches: matchHistoryStore.get(identity.uid) || [],
+      transactions: transactionStore.get(identity.uid) || [],
+    });
+  });
+
+  // Public Open Mabar Rooms Browser (lets anyone find & join live waiting rooms in 1 click)
+  app.get('/api/rooms/open', (_req, res) => {
+    const now = Date.now();
+    const list = [];
+    for (const room of roomsById.values()) {
+      const maxSeats = room.matchFormat === '2v2' ? 4 : 2;
+      if (room.status !== 'waiting' || room.expiresAt <= now || room.participants.length >= maxSeats) {
+        continue;
+      }
+      const host = serializeRoomUser(room.hostId);
+      list.push({
+        roomId: room.roomId,
+        roomCode: room.roomCode,
+        entryFee: room.entryFee,
+        gameVariant: room.gameVariant,
+        matchFormat: room.matchFormat,
+        seatsCount: room.participants.length,
+        maxSeats,
+        createdAt: room.createdAt,
+        host: host
+          ? {
+              username: host.username,
+              avatar: host.avatar,
+              frame: host.frame,
+              rating: host.rating,
+              online: host.online,
+            }
+          : null,
+      });
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    res.json({ rooms: list.slice(0, 20) });
+  });
+
+  // Authoritative Private Rooms REST APIs (guarantees room operations even across brief WS reconnects)
+  app.get('/api/rooms/active', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const active = findActiveWaitingRoomForUser(identity.uid);
+    res.json({ room: active ? serializeRoom(active) : null });
+  });
+
+  app.post('/api/rooms/create', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    getOrCreateProfile(identity.uid);
+    const result = createPrivateRoomForUser(
+      identity.uid,
+      req.body?.entryFee,
+      req.body?.gameVariant,
+      req.body?.matchFormat,
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+    res.json({ room: result.room });
+  });
+
+  app.post('/api/rooms/join', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    getOrCreateProfile(identity.uid);
+    const result = joinPrivateRoomByCode(identity.uid, req.body?.roomCode);
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+    res.json({ room: result.room });
+  });
+
+  app.post('/api/rooms/:roomId/leave', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const left = leavePrivateRoomForUser(identity.uid, req.params.roomId);
+    res.json({ left });
+  });
+
+  app.post('/api/rooms/:roomId/start', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const result = startPrivateRoomMatch(identity.uid, req.params.roomId);
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+    res.json({ match: result.match });
+  });
+
+  app.get('/api/rooms/:roomId', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const room = roomsById.get(req.params.roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found' });
+      return;
+    }
+    if (!room.participants.includes(identity.uid)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const match = room.matchId ? activeMatches.get(room.matchId) : undefined;
+    res.json({
+      room: serializeRoom(room),
+      match: match && match.rules.phase !== 'gameover' ? serializeMatchState(match, identity.uid) : null,
+    });
+  });
+
+  // Vite or Static Frontend Serving
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws) => {
+    let authedUid: string | null = null;
+    let lastAimSentAt = 0;
+
+    ws.on('message', async (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = typeof msg.type === 'string' ? msg.type : '';
+
+      if (type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        return;
+      }
+
+      if (type === 'auth') {
+        const token = typeof msg.token === 'string' ? msg.token : '';
+        const identity = await authenticateRawToken(token);
+        if (!identity) {
+          ws.send(JSON.stringify({ type: 'auth:error', error: 'Invalid credentials' }));
+          return;
+        }
+        authedUid = identity.uid;
+        let set = activeSockets.get(authedUid);
+        if (!set) {
+          set = new Set();
+          activeSockets.set(authedUid, set);
+        }
+        set.add(ws);
+        const profile = getOrCreateProfile(authedUid);
+        broadcastPresenceToFriends(authedUid, true);
+
+        // Check if player has an active match to restore
+        const existingMatchId = userMatchIndex.get(authedUid);
+        const activeMatch = existingMatchId ? activeMatches.get(existingMatchId) : undefined;
+        if (activeMatch && activeMatch.rules.phase !== 'gameover') {
+          const timer = activeMatch.disconnectTimers.get(authedUid);
+          if (timer) {
+            clearTimeout(timer);
+            activeMatch.disconnectTimers.delete(authedUid);
+          }
+          const seatPlayer = activeMatch.seats.find((s) => s.uid === authedUid);
+          if (seatPlayer) seatPlayer.connected = true;
+          broadcastToMatch(activeMatch, { type: 'match:opponent_reconnected', matchId: activeMatch.matchId }, authedUid);
+        }
+
+        const activeRoom = findActiveWaitingRoomForUser(authedUid);
+
+        ws.send(
+          JSON.stringify({
+            type: 'auth:ok',
+            uid: authedUid,
+            profile,
+            activeRoom: activeRoom ? serializeRoom(activeRoom) : null,
+            activeMatch:
+              activeMatch && activeMatch.rules.phase !== 'gameover'
+                ? serializeMatchState(activeMatch, authedUid)
+                : null,
+          }),
+        );
+        return;
+      }
+
+      if (!authedUid) {
+        ws.send(JSON.stringify({ type: 'error', error: 'Authenticate first.' }));
+        return;
+      }
+
+      const uid = authedUid;
+
+      // -------------------- PRIVATE ROOMS --------------------
+      if (type === 'room:create') {
+        const result = createPrivateRoomForUser(uid, msg.entryFee, msg.gameVariant, msg.matchFormat);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: 'room:error', code: result.code, error: result.error }));
+        }
+        return;
+      }
+
+      if (type === 'room:join') {
+        const result = joinPrivateRoomByCode(uid, msg.roomCode);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: 'room:error', code: result.code, error: result.error }));
+        }
+        return;
+      }
+
+      if (type === 'room:leave') {
+        const roomId = typeof msg.roomId === 'string' ? msg.roomId : '';
+        leavePrivateRoomForUser(uid, roomId);
+        return;
+      }
+
+      if (type === 'room:invite') {
+        const roomId = typeof msg.roomId === 'string' ? msg.roomId : '';
+        const targetUid = typeof msg.friendId === 'string' ? msg.friendId : '';
+        const room = roomsById.get(roomId);
+        if (!room || room.hostId !== uid || room.status !== 'waiting') return;
+        const host = getOrCreateProfile(uid);
+        sendToUser(targetUid, {
+          type: 'room:invitation',
+          roomCode: room.roomCode,
+          entryFee: room.entryFee,
+          from: { uid: host.uid, username: host.username, avatar: host.avatar },
+        });
+        ws.send(JSON.stringify({ type: 'room:invite_sent', targetUid }));
+        return;
+      }
+
+      if (type === 'room:start') {
+        const roomId = typeof msg.roomId === 'string' ? msg.roomId : '';
+        const result = startPrivateRoomMatch(uid, roomId);
+        if (!result.ok) {
+          ws.send(JSON.stringify({ type: 'room:error', code: result.code, error: result.error }));
+        }
+        return;
+      }
+
+      // -------------------- QUICK MATCH QUEUE --------------------
+      if (type === 'queue:join') {
+        const mode = msg.mode === 'online_ranked' ? 'online_ranked' : 'quick_match';
+        const fee = sanitizeEntryFee(msg.entryFee);
+        const profile = getOrCreateProfile(uid);
+        if (profile.coins < fee) {
+          ws.send(JSON.stringify({ type: 'queue:error', error: 'Insufficient coins for this table entry fee.' }));
+          return;
+        }
+        // Remove existing queue entry for this user
+        const existingIdx = matchmakingQueue.findIndex((q) => q.uid === uid);
+        if (existingIdx !== -1) matchmakingQueue.splice(existingIdx, 1);
+
+        matchmakingQueue.push({
+          uid,
+          mode,
+          entryFee: fee,
+          rating: profile.rating,
+          joinedAt: Date.now(),
+        });
+        ws.send(JSON.stringify({ type: 'queue:searching', mode, entryFee: fee }));
+        return;
+      }
+
+      if (type === 'queue:leave') {
+        const idx = matchmakingQueue.findIndex((q) => q.uid === uid);
+        if (idx !== -1) matchmakingQueue.splice(idx, 1);
+        ws.send(JSON.stringify({ type: 'queue:cancelled' }));
+        return;
+      }
+
+      // -------------------- AUTHORITATIVE MATCH ACTIONS --------------------
+      if (type === 'match:reconnect') {
+        const matchId = typeof msg.matchId === 'string' ? msg.matchId : '';
+        const reconnectToken = typeof msg.reconnectToken === 'string' ? msg.reconnectToken : '';
+        const match = activeMatches.get(matchId);
+        if (!match) {
+          ws.send(JSON.stringify({ type: 'match:error', error: 'Match not found or expired.' }));
+          return;
+        }
+        const seatIdx = getSeatIndexForUid(match, uid);
+        const seatPlayer = seatIdx >= 0 ? match.seats[seatIdx] : null;
+        if (!seatPlayer || seatPlayer.reconnectToken !== reconnectToken) {
+          ws.send(JSON.stringify({ type: 'match:error', error: 'Invalid reconnect token.' }));
+          return;
+        }
+        const timer = match.disconnectTimers.get(uid);
+        if (timer) {
+          clearTimeout(timer);
+          match.disconnectTimers.delete(uid);
+        }
+        seatPlayer.connected = true;
+        broadcastToMatch(match, { type: 'match:opponent_reconnected', matchId }, uid);
+        ws.send(JSON.stringify({ type: 'match:state', match: serializeMatchState(match, uid) }));
+        return;
+      }
+
+      const matchId = typeof msg.matchId === 'string' ? msg.matchId : userMatchIndex.get(uid) || '';
+      const match = activeMatches.get(matchId);
+      if (!match) return;
+
+      const callerSeatIdx = getSeatIndexForUid(match, uid);
+      if (callerSeatIdx < 0) return;
+      const callerSlot: PlayerSlot = callerSeatIdx % 2 === 0 ? 'A' : 'B';
+      const activeSeatIdx = match.rules.activeSeatIndex ?? (match.rules.currentTurn === 'A' ? 0 : 1);
+
+      if (type === 'match:aim') {
+        if (callerSeatIdx !== activeSeatIdx || match.simulating || match.rules.phase === 'gameover') return;
+        const now = Date.now();
+        if (now - lastAimSentAt < 45) return; // throttle 22Hz
+        lastAimSentAt = now;
+        const angle = typeof msg.angle === 'number' && Number.isFinite(msg.angle) ? msg.angle : 0;
+        const spinX = typeof msg.spinX === 'number' && Number.isFinite(msg.spinX) ? Math.max(-1, Math.min(1, msg.spinX)) : 0;
+        const spinY = typeof msg.spinY === 'number' && Number.isFinite(msg.spinY) ? Math.max(-1, Math.min(1, msg.spinY)) : 0;
+        const power = typeof msg.power === 'number' && Number.isFinite(msg.power) ? Math.max(0, Math.min(1, msg.power)) : 0;
+        broadcastToMatch(match, { type: 'match:aim_update', matchId: match.matchId, angle, spinX, spinY, power }, uid);
+        return;
+      }
+
+      if (type === 'match:place_cue_ball') {
+        if (callerSeatIdx !== activeSeatIdx || match.simulating || !match.rules.ballInHand || match.rules.phase === 'gameover') {
+          return;
+        }
+        const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : -1;
+        const y = typeof msg.y === 'number' && Number.isFinite(msg.y) ? msg.y : -1;
+        if (!isValidCueBallPlacement(match.balls, x, y, match.rules.headstringOnly)) {
+          return;
+        }
+        const cue = match.balls.find((b) => b.id === 0);
+        if (cue) {
+          cue.x = x;
+          cue.y = y;
+          cue.pocketed = false;
+          cue.pocketAnimProgress = 0;
+          match.seq += 1;
+          broadcastToMatch(match, { type: 'match:cue_placed', matchId: match.matchId, x, y, seq: match.seq });
+        }
+        return;
+      }
+
+      if (type === 'match:shot') {
+        if (callerSeatIdx !== activeSeatIdx || match.simulating || match.rules.phase === 'gameover') {
+          ws.send(JSON.stringify({ type: 'match:shot_rejected', error: 'Not your turn or balls still in motion.' }));
+          return;
+        }
+
+        const angle = typeof msg.angle === 'number' && Number.isFinite(msg.angle) ? msg.angle : 0;
+        const power = typeof msg.power === 'number' && Number.isFinite(msg.power) ? Math.max(0.02, Math.min(1, msg.power)) : 0.5;
+        const spinX = typeof msg.spinX === 'number' && Number.isFinite(msg.spinX) ? Math.max(-1, Math.min(1, msg.spinX)) : 0;
+        const spinY = typeof msg.spinY === 'number' && Number.isFinite(msg.spinY) ? Math.max(-1, Math.min(1, msg.spinY)) : 0;
+        const cueBallPos =
+          msg.cueBallPos && typeof msg.cueBallPos === 'object'
+            ? {
+                x: Number((msg.cueBallPos as { x?: unknown }).x),
+                y: Number((msg.cueBallPos as { y?: unknown }).y),
+              }
+            : undefined;
+
+        const shooterCueId = match.seats[callerSeatIdx]?.equippedCue || match.playerA.equippedCue;
+        const shot: ShotInput = {
+          angle,
+          power,
+          spinX,
+          spinY,
+          cueBallPos,
+          seq: match.seq + 1,
+          cueId: shooterCueId,
+        };
+
+        runServerPhysicsAndResolve(match, shooterCueId, shot, callerSlot);
+        return;
+      }
+
+      if (type === 'match:chat') {
+        const now = Date.now();
+        const last = match.lastChatAt.get(uid) || 0;
+        if (now - last < 1200) return; // anti-spam rate limit
+        match.lastChatAt.set(uid, now);
+
+        const rawText = typeof msg.text === 'string' ? msg.text.replace(/[<>]/g, '').trim().slice(0, 64) : '';
+        const rawEmote = typeof msg.emote === 'string' && (BILLIARD_EMOTES as readonly string[]).includes(msg.emote) ? msg.emote : '';
+        if (!rawText && !rawEmote) return;
+
+        const safeText = (QUICK_CHAT_MESSAGES as readonly string[]).includes(rawText)
+          ? rawText
+          : rawText;
+
+        const sender = getOrCreateProfile(uid);
+        broadcastToMatch(match, {
+          type: 'match:chat_message',
+          matchId: match.matchId,
+          senderUid: uid,
+          senderName: sender.username,
+          text: safeText,
+          emote: rawEmote,
+          timestamp: now,
+        });
+        return;
+      }
+
+      if (type === 'match:concede') {
+        if (match.rules.phase === 'gameover') return;
+        const winner: PlayerSlot = callerSlot === 'A' ? 'B' : 'A';
+        finalizeMatch(match, winner, 'Opponent conceded the match.');
+        return;
+      }
+
+      if (type === 'match:rematch') {
+        if (match.rules.phase !== 'gameover') return;
+        match.rematchVotes.add(uid);
+        broadcastToMatch(match, { type: 'match:rematch_requested', matchId: match.matchId, fromUid: uid }, uid);
+
+        const requiredHumans = match.seats.filter((s) => !s.isBot);
+        if (requiredHumans.every((s) => match.rematchVotes.has(s.uid))) {
+          for (const h of requiredHumans) {
+            if (getOrCreateProfile(h.uid).coins < match.entryFee) {
+              broadcastToMatch(match, { type: 'match:error', error: 'Insufficient coins for rematch stake.' });
+              return;
+            }
+          }
+          if (match.entryFee > 0) {
+            for (const h of requiredHumans) {
+              const prof = getOrCreateProfile(h.uid);
+              prof.coins -= match.entryFee;
+              recordTransaction(prof.uid, -match.entryFee, 'match_entry', 'rematch');
+            }
+          }
+          const nextMatch = createAuthoritativeMatch(
+            match.playerB.uid,
+            match.playerA.uid,
+            match.gameMode,
+            match.entryFee,
+            match.roomId,
+            match.rules.gameVariant,
+            match.matchFormat,
+            match.playerB2?.uid,
+            match.playerA2?.uid,
+          );
+          for (const s of nextMatch.seats) {
+            if (!s.isBot) {
+              sendToUser(s.uid, { type: 'match:started', match: serializeMatchState(nextMatch, s.uid) });
+            }
+          }
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!authedUid) return;
+      const uid = authedUid;
+      const sockets = activeSockets.get(uid);
+      if (sockets) {
+        sockets.delete(ws);
+        if (sockets.size === 0) {
+          activeSockets.delete(uid);
+          broadcastPresenceToFriends(uid, false);
+
+          // Remove from matchmaking queue if disconnected
+          const qIdx = matchmakingQueue.findIndex((q) => q.uid === uid);
+          if (qIdx !== -1) matchmakingQueue.splice(qIdx, 1);
+
+          // Start 45s reconnect grace timer if in an active match
+          const mId = userMatchIndex.get(uid);
+          const match = mId ? activeMatches.get(mId) : undefined;
+          if (match && match.rules.phase !== 'gameover') {
+            const seatIdx = getSeatIndexForUid(match, uid);
+            const seatPlayer = seatIdx >= 0 ? match.seats[seatIdx] : null;
+            if (seatPlayer) seatPlayer.connected = false;
+            broadcastToMatch(
+              match,
+              {
+                type: 'match:opponent_disconnected',
+                matchId: match.matchId,
+                countdownSec: 45,
+              },
+              uid,
+            );
+            const timer = setTimeout(() => {
+              if (match.rules.phase === 'gameover') return;
+              const winner: PlayerSlot = seatIdx % 2 === 0 ? 'B' : 'A';
+              finalizeMatch(match, winner, 'Player failed to reconnect within 45 seconds.');
+            }, 45_000);
+            match.disconnectTimers.set(uid, timer);
+          }
+        }
+      }
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`ZENN BILLIARD server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

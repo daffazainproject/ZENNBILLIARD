@@ -1,0 +1,8 @@
+{
+  "name": "ZENN BILLIARD",
+  "description": "ZENN BILLIARD — Luxury real-time multiplayer 8-Ball & 9-Ball billiard club with precision physics, private rooms, quick match, Pro AI, and custom cues.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
