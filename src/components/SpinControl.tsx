@@ -92,7 +92,7 @@ export const SpinControl: React.FC<SpinControlProps> = ({
         type="button"
         disabled={disabled}
         onClick={() => onChange(0, 0)}
-        className={`font-bold text-slate-200 bg-[#081911]/95 border border-amber-400/35 rounded-md hover:border-amber-400 transition-colors ${
+        className={`font-bold text-white bg-[#0c1e4d]/95 border border-white/30 rounded-md hover:border-yellow-400 transition-colors ${
           isCompact ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-2 py-0.5'
         }`}
       >

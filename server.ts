@@ -15,6 +15,7 @@ import {
   QUICK_CHAT_MESSAGES,
   sanitizeEntryFee,
   SHOP_CATALOG,
+  TURN_DURATION_MS,
 } from './src/game/constants.ts';
 import { applyXpProgress, calculateEloDelta, computeMatchRewards } from './src/game/elo.ts';
 import {
@@ -27,8 +28,8 @@ import {
 } from './src/game/physics.ts';
 import { createInitialRulesState, createRackForVariant } from './src/game/rack.ts';
 import { extractRoomCode } from './src/game/roomCode.ts';
-import { evaluateShotOutcome } from './src/game/rules.ts';
-import { computeAiShot, chooseAiCueBallPlacement } from './src/game/ai.ts';
+import { evaluateShotOutcome, evaluateTurnTimeout } from './src/game/rules.ts';
+import { computeAiShotPlan, chooseAiCueBallPlacement } from './src/game/ai.ts';
 import type {
   BallState,
   GameVariant,
@@ -58,11 +59,7 @@ try {
 }
 
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto
-    .createHash('sha256')
-    .update(`zenn-billiard-session:${firebaseProjectId || 'local-dev'}`)
-    .digest('hex');
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 if (firebaseProjectId) {
   const adminApp = getAdminApps().length
@@ -227,6 +224,8 @@ interface AuthoritativeMatch {
   simulating: boolean;
   simTimer: NodeJS.Timeout | null;
   aiTimer: NodeJS.Timeout | null;
+  turnTimer: NodeJS.Timeout | null;
+  turnDeadlineAt: number | null;
   telemetry: ShotTelemetry;
   startedAt: number;
   lastActivityAt: number;
@@ -647,6 +646,8 @@ function serializeMatchState(match: AuthoritativeMatch, viewerUid: string) {
     simulating: match.simulating,
     balls: match.balls,
     rules: match.rules,
+    turnDeadlineAt: match.turnDeadlineAt,
+    serverNow: Date.now(),
     playerA: serializeParticipantPublic(match.playerA),
     playerB: serializeParticipantPublic(match.playerB),
     ...(match.playerA2 ? { playerA2: serializeParticipantPublic(match.playerA2) } : {}),
@@ -710,9 +711,57 @@ function broadcastToMatch(match: AuthoritativeMatch, payload: object, excludeUid
   }
 }
 
+function clearTurnTimer(match: AuthoritativeMatch): void {
+  if (match.turnTimer) {
+    clearTimeout(match.turnTimer);
+    match.turnTimer = null;
+  }
+}
+
+function resetAndStartTurnTimer(match: AuthoritativeMatch, extraGraceMs = 0): void {
+  clearTurnTimer(match);
+  if (match.rules.phase === 'gameover') {
+    match.turnDeadlineAt = null;
+    match.rules.turnDeadlineAt = null;
+    return;
+  }
+  const waitMs = TURN_DURATION_MS + extraGraceMs;
+  match.turnDeadlineAt = Date.now() + waitMs;
+  match.rules.turnDeadlineAt = match.turnDeadlineAt;
+  match.turnTimer = setTimeout(() => {
+    match.turnTimer = null;
+    if (match.simulating || match.rules.phase === 'gameover') return;
+    if (match.aiTimer) {
+      clearTimeout(match.aiTimer);
+      match.aiTimer = null;
+    }
+    match.rules = evaluateTurnTimeout(match.rules);
+    match.seq += 1;
+    match.lastActivityAt = Date.now();
+    resetAndStartTurnTimer(match);
+    broadcastToMatch(match, {
+      type: 'match:turn_timeout',
+      matchId: match.matchId,
+      seq: match.seq,
+      rules: match.rules,
+      turnDeadlineAt: match.turnDeadlineAt,
+      serverNow: Date.now(),
+    });
+    scheduleServerAiTurnIfNeeded(match);
+  }, waitMs);
+}
+
 function runServerPhysicsAndResolve(match: AuthoritativeMatch, shooterCueId: string, shot: ShotInput, shooterSlot: PlayerSlot): void {
   if (!applyCueShot(match.balls, shot, match.rules.headstringOnly, getCueStats(shooterCueId))) {
     return;
+  }
+
+  clearTurnTimer(match);
+  match.turnDeadlineAt = null;
+  match.rules.turnDeadlineAt = null;
+  if (match.aiTimer) {
+    clearTimeout(match.aiTimer);
+    match.aiTimer = null;
   }
 
   match.seq += 1;
@@ -773,12 +822,15 @@ function runServerPhysicsAndResolve(match: AuthoritativeMatch, shooterCueId: str
       if (nextRules.phase === 'gameover' && nextRules.winner) {
         finalizeMatch(match, nextRules.winner, nextRules.winReason || 'Match finished');
       } else {
+        resetAndStartTurnTimer(match);
         broadcastToMatch(match, {
           type: 'match:turn_resolved',
           matchId: match.matchId,
           seq: match.seq,
           balls: match.balls,
           rules: match.rules,
+          turnDeadlineAt: match.turnDeadlineAt,
+          serverNow: Date.now(),
         });
         scheduleServerAiTurnIfNeeded(match);
       }
@@ -814,15 +866,32 @@ function scheduleServerAiTurnIfNeeded(match: AuthoritativeMatch): void {
       }
     }
 
-    const aiShot = computeAiShot(match.balls, match.rules, 'pro');
-    const shot: ShotInput = {
-      ...aiShot,
-      cueBallPos: cuePos,
-      seq: match.seq + 1,
-      cueId: activeActor.equippedCue,
-    };
-    runServerPhysicsAndResolve(match, activeActor.equippedCue, shot, seatIdx % 2 === 0 ? 'A' : 'B');
-  }, 320);
+    const plan = computeAiShotPlan(match.balls, match.rules, 'pro');
+    broadcastToMatch(match, {
+      type: 'match:aim_update',
+      matchId: match.matchId,
+      angle: plan.shot.angle,
+      spinX: plan.shot.spinX,
+      spinY: plan.shot.spinY,
+      power: plan.shot.power,
+      isBotAim: true,
+      targetBallId: plan.targetBallId,
+      aiReasonEn: plan.reasonEn,
+      aiReasonId: plan.reasonId,
+    });
+
+    match.aiTimer = setTimeout(() => {
+      match.aiTimer = null;
+      if (match.rules.phase === 'gameover' || match.simulating) return;
+      const shot: ShotInput = {
+        ...plan.shot,
+        cueBallPos: cuePos,
+        seq: match.seq + 1,
+        cueId: activeActor.equippedCue,
+      };
+      runServerPhysicsAndResolve(match, activeActor.equippedCue, shot, seatIdx % 2 === 0 ? 'A' : 'B');
+    }, 1150);
+  }, 1050);
 }
 
 function createAuthoritativeMatch(
@@ -860,6 +929,8 @@ function createAuthoritativeMatch(
     simulating: false,
     simTimer: null,
     aiTimer: null,
+    turnTimer: null,
+    turnDeadlineAt: null,
     telemetry: {
       firstContactBallId: null,
       pocketedBallIds: [],
@@ -877,10 +948,14 @@ function createAuthoritativeMatch(
   for (const s of seats) {
     if (!s.isBot) userMatchIndex.set(s.uid, matchId);
   }
+  resetAndStartTurnTimer(match, 1800);
   return match;
 }
 
 function finalizeMatch(match: AuthoritativeMatch, winnerSlot: PlayerSlot, winReason: string): void {
+  clearTurnTimer(match);
+  match.turnDeadlineAt = null;
+  match.rules.turnDeadlineAt = null;
   if (match.simTimer) {
     clearInterval(match.simTimer);
     match.simTimer = null;
@@ -1192,7 +1267,7 @@ async function startServer() {
     res.json({ scope, rankings: sorted });
   });
 
-  // Search Players
+  // Search & Auto-Recommended Registered Players
   app.get('/api/players/search', async (req, res) => {
     const identity = await authenticateBearer(req.headers.authorization);
     if (!identity) {
@@ -1203,10 +1278,16 @@ async function startServer() {
     const results = Array.from(profiles.values())
       .filter((p) => {
         if (p.uid === identity.uid) return false;
-        if (!q) return isUserOnline(p.uid);
+        if (!q) return true;
         return p.username.toLowerCase().includes(q) || p.playerId.toLowerCase().includes(q);
       })
-      .slice(0, 20)
+      .sort((a, b) => {
+        const aOn = isUserOnline(a.uid) ? 1 : 0;
+        const bOn = isUserOnline(b.uid) ? 1 : 0;
+        if (aOn !== bOn) return bOn - aOn;
+        return b.updatedAt.localeCompare(a.updatedAt) || b.rating - a.rating;
+      })
+      .slice(0, 30)
       .map((p) => ({
         uid: p.uid,
         playerId: p.playerId,
@@ -1451,6 +1532,89 @@ async function startServer() {
     res.json({
       matches: matchHistoryStore.get(identity.uid) || [],
       transactions: transactionStore.get(identity.uid) || [],
+    });
+  });
+
+  // Settle Quick Match vs Pro AI (updates coins, Elo, XP, and match history)
+  app.post('/api/matches/quick-ai/settle', async (req, res) => {
+    const identity = await authenticateBearer(req.headers.authorization);
+    if (!identity) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const profile = getOrCreateProfile(identity.uid);
+    const won = Boolean(req.body?.won);
+    const fee = sanitizeEntryFee(req.body?.entryFee);
+    const shots =
+      typeof req.body?.shots === 'number' && Number.isFinite(req.body.shots)
+        ? Math.max(1, Math.min(200, Math.floor(req.body.shots)))
+        : 1;
+    const duration =
+      typeof req.body?.duration === 'number' && Number.isFinite(req.body.duration)
+        ? Math.max(1, Math.min(7200, Math.floor(req.body.duration)))
+        : 60;
+    const oppRating =
+      typeof req.body?.opponentRating === 'number' && Number.isFinite(req.body.opponentRating)
+        ? Math.max(1000, Math.min(2600, Math.floor(req.body.opponentRating)))
+        : 2100;
+    const oppName =
+      typeof req.body?.opponentName === 'string' && req.body.opponentName.trim().length > 0
+        ? req.body.opponentName.trim().slice(0, 32)
+        : 'Pro AI Challenger';
+    const oppAvatar =
+      typeof req.body?.opponentAvatar === 'string' && req.body.opponentAvatar.trim().length > 0
+        ? req.body.opponentAvatar.trim().slice(0, 64)
+        : 'avatar_master';
+
+    if (fee > profile.coins) {
+      res.status(400).json({ error: 'Insufficient coins for selected Quick Match stake.' });
+      return;
+    }
+
+    if (fee > 0) {
+      profile.coins -= fee;
+      recordTransaction(profile.uid, -fee, 'match_entry', 'quick_ai_match');
+    }
+
+    const rew = computeMatchRewards(won, fee, shots);
+    const delta = calculateEloDelta(profile.rating, oppRating, won);
+    const prog = applyXpProgress(profile.level, profile.xp, rew.xpEarned);
+
+    profile.level = prog.level;
+    profile.xp = prog.xp;
+    profile.coins += rew.coinsEarned;
+    profile.rating = Math.max(100, profile.rating + delta);
+    profile.matches += 1;
+    if (won) profile.wins += 1;
+    else profile.losses += 1;
+    profile.updatedAt = new Date().toISOString();
+    weeklyRatings.set(profile.uid, (weeklyRatings.get(profile.uid) || 0) + delta);
+    if (rew.coinsEarned > 0) {
+      recordTransaction(profile.uid, rew.coinsEarned, 'match_reward', 'quick_ai_match');
+    }
+
+    const hist: MatchHistoryRecord = {
+      matchId: `qai_${crypto.randomBytes(5).toString('hex')}`,
+      playerId: profile.uid,
+      opponentName: oppName,
+      opponentAvatar: oppAvatar,
+      result: won ? 'win' : 'loss',
+      shots,
+      duration,
+      xpEarned: rew.xpEarned,
+      coinsEarned: rew.coinsEarned,
+      ratingDelta: delta,
+      createdAt: new Date().toISOString(),
+    };
+    const list = matchHistoryStore.get(profile.uid) || [];
+    list.unshift(hist);
+    matchHistoryStore.set(profile.uid, list.slice(0, 50));
+
+    res.json({
+      profile,
+      xpEarned: rew.xpEarned,
+      coinsEarned: rew.coinsEarned,
+      ratingDelta: delta,
     });
   });
 

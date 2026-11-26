@@ -80,6 +80,18 @@ export interface RuleOptions {
   loseOnEightBallScratch: boolean;
 }
 
+export type AiShotType = 'break' | 'direct' | 'combo' | 'bank' | 'safety' | 'kick' | 'fallback';
+
+export interface AiShotPlan {
+  shot: ShotInput;
+  targetBallId: number | null;
+  pocketId: number | null;
+  shotType: AiShotType;
+  estimatedSuccess: number;
+  reasonEn: string;
+  reasonId: string;
+}
+
 export interface MatchRulesState {
   gameVariant: GameVariant;
   matchFormat?: MatchFormat;
@@ -101,6 +113,7 @@ export interface MatchRulesState {
   pottedCountA: number;
   pottedCountB: number;
   turnNumber: number;
+  turnDeadlineAt?: number | null;
 }
 
 export interface AimPrediction {
@@ -163,3 +176,18 @@ export interface UserSettings {
   sensitivity: number;
   aimGuide?: 'standard' | 'pro';
 }
+
+export interface OnlineParticipantMeta {
+  uid: string;
+  username: string;
+  avatar: string;
+  frame: string;
+  level: number;
+  rating: number;
+  equippedCue: string;
+  equippedTable: string;
+  equippedEffect: string;
+  connected: boolean;
+  isBot?: boolean;
+}
+

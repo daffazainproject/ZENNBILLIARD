@@ -1,114 +1,160 @@
-import React, { useEffect, useState } from 'react';
-import { Loader2, Users, X, Zap } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Cpu, Loader2, Shield, Sparkles, Users, X, Zap } from 'lucide-react';
 import { MAX_CUSTOM_ENTRY_FEE, PRESET_ENTRY_FEES, sanitizeEntryFee } from '../game/constants.ts';
+import { pickRandomQuickMatchOpponent } from '../game/quickMatchAi.ts';
+import type { GameVariant, OnlineParticipantMeta } from '../game/types.ts';
 import { safeFetchJson } from '../services/apiFallback.ts';
 import { audioEngine } from '../services/audio.ts';
-import { wsClient } from '../services/wsClient.ts';
+import { PlayerAvatar } from './PlayerAvatar.tsx';
 
 interface QuickMatchModalProps {
-  mode: 'quick_match' | 'online_ranked';
-  searching: boolean;
-  error: string | null;
   playerCoins: number;
-  wsStatus?: 'connected' | 'connecting' | 'disconnected';
-  onClearError?: () => void;
+  onStartQuickMatch: (cfg: {
+    variant: GameVariant;
+    entryFee: number;
+    opponent: OnlineParticipantMeta;
+  }) => void;
   onOpenPrivateRoom?: () => void;
   onClose: () => void;
 }
 
 export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
-  mode,
-  searching,
-  error,
   playerCoins,
-  wsStatus = 'connected',
-  onClearError,
+  onStartQuickMatch,
   onOpenPrivateRoom,
   onClose,
 }) => {
+  const [variant, setVariant] = useState<GameVariant>('8ball');
   const [entryFee, setEntryFee] = useState(0);
   const [customStakeInput, setCustomStakeInput] = useState('');
-  const [elapsed, setElapsed] = useState(0);
+  const [phase, setPhase] = useState<'setup' | 'searching' | 'matched'>('setup');
+  const [matchedOpponent, setMatchedOpponent] = useState<OnlineParticipantMeta | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [serverStats, setServerStats] = useState<{ onlinePlayers: number; openRoomsCount: number } | null>(null);
+  const [openRoomsCount, setOpenRoomsCount] = useState<number>(0);
+
+  const searchTimerRef = useRef<number | null>(null);
+  const launchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    void safeFetchJson<{ ok?: boolean; onlinePlayers?: number; openRoomsCount?: number }>('/api/health').then((res) => {
+    void safeFetchJson<{ ok?: boolean; openRoomsCount?: number }>('/api/health').then((res) => {
       if (res.ok && res.data) {
-        setServerStats({
-          onlinePlayers: Number(res.data.onlinePlayers || 0),
-          openRoomsCount: Number(res.data.openRoomsCount || 0),
-        });
+        setOpenRoomsCount(Number(res.data.openRoomsCount || 0));
       }
     });
+    return () => {
+      if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+      if (launchTimerRef.current) window.clearTimeout(launchTimerRef.current);
+    };
   }, []);
-
-  useEffect(() => {
-    if (!searching) {
-      setElapsed(0);
-      return;
-    }
-    const timer = window.setInterval(() => setElapsed((s) => s + 1), 1000);
-    return () => window.clearInterval(timer);
-  }, [searching]);
 
   const maxAllowed = Math.min(MAX_CUSTOM_ENTRY_FEE, Math.max(0, playerCoins));
   const resolvedFee = sanitizeEntryFee(entryFee, MAX_CUSTOM_ENTRY_FEE);
 
-  const handleStartSearch = () => {
+  const handleFindOpponent = () => {
     audioEngine.playClick();
-    onClearError?.();
     setLocalError(null);
     if (resolvedFee > playerCoins) {
       setLocalError('Insufficient coins for this stake.');
       return;
     }
-    const sent = wsClient.send({ type: 'queue:join', mode, entryFee: resolvedFee });
-    if (!sent) {
-      setLocalError(
-        'Server WebSocket matchmaking tidak aktif di hosting statis. Gunakan Mabar Online (Private Room) untuk main jarak jauh via Firebase atau VS Pro AI!',
-      );
-    }
+
+    setPhase('searching');
+    searchTimerRef.current = window.setTimeout(() => {
+      const challenger = pickRandomQuickMatchOpponent();
+      setMatchedOpponent(challenger);
+      setPhase('matched');
+      audioEngine.playNotification();
+
+      launchTimerRef.current = window.setTimeout(() => {
+        onStartQuickMatch({
+          variant,
+          entryFee: resolvedFee,
+          opponent: challenger,
+        });
+      }, 750);
+    }, 1050);
   };
 
   const handleCancel = () => {
     audioEngine.playClick();
-    wsClient.send({ type: 'queue:leave' });
+    if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    if (launchTimerRef.current) window.clearTimeout(launchTimerRef.current);
     onClose();
   };
-
-  const activeError = localError || error;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Matchmaking"
-        className="w-full max-w-md bg-[#0b2117] border border-amber-500/35 rounded-2xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+        aria-label="Quick Match"
+        className="w-full max-w-md glass-panel rounded-3xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
       >
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
-          <h2 className="font-display text-xl font-bold text-amber-300">
-            {mode === 'online_ranked' ? 'Play Online (Ranked)' : 'Quick Match'}
-          </h2>
+          <div>
+            <h2 className="font-display text-xl font-bold text-yellow-300">Quick Match · Pro Challenger</h2>
+            <p className="text-[11px] text-sky-200/90">
+              Random pairing against elite Pro AI Grandmasters
+            </p>
+          </div>
           <button
             type="button"
             aria-label="Close Matchmaking"
             onClick={handleCancel}
-            className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300"
+            className="p-2 rounded-xl neu-surface text-slate-300 hover:text-white"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        {activeError && (
-          <div className="p-3 rounded-lg bg-red-950/80 border border-red-500/50 text-xs text-red-200">
-            {activeError}
+        {localError && (
+          <div className="p-3 rounded-xl bg-red-950/80 border border-red-500/50 text-xs text-red-200">
+            {localError}
           </div>
         )}
 
-        {!searching ? (
+        {phase === 'setup' && (
           <div className="space-y-4">
+            {/* Variant Selector */}
+            <div className="space-y-2">
+              <span className="block text-xs font-semibold text-slate-300">Select Billiard Mode</span>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="quickmatch-variant-8ball"
+                  onClick={() => {
+                    audioEngine.playClick();
+                    setVariant('8ball');
+                  }}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all ${
+                    variant === '8ball' ? 'neu-btn-gold' : 'neu-inset text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <span className="w-4 h-4 rounded-full bg-zinc-950 text-white text-[10px] flex items-center justify-center border border-white/40">
+                    8
+                  </span>
+                  <span>8 Ball</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="quickmatch-variant-9ball"
+                  onClick={() => {
+                    audioEngine.playClick();
+                    setVariant('9ball');
+                  }}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all ${
+                    variant === '9ball' ? 'neu-btn-gold' : 'neu-inset text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <span className="w-4 h-4 rounded-full bg-yellow-400 text-slate-950 text-[10px] flex items-center justify-center font-extrabold">
+                    9
+                  </span>
+                  <span>9 Ball</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Entry Stake Selector */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-300">Table Entry Stake (Winner takes 2x)</span>
@@ -124,13 +170,14 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     type="button"
                     disabled={playerCoins < fee}
                     onClick={() => {
+                      audioEngine.playClick();
                       setEntryFee(fee);
                       setCustomStakeInput(fee === 0 ? '' : String(fee));
                     }}
-                    className={`py-2 rounded-xl border text-xs font-mono-tabular font-bold transition-colors disabled:opacity-40 ${
+                    className={`py-2 rounded-xl text-xs font-mono-tabular font-bold transition-all disabled:opacity-40 ${
                       resolvedFee === fee
-                        ? 'bg-amber-500 text-slate-950 border-amber-300'
-                        : 'bg-[#07150f] text-slate-200 border-white/15 hover:border-amber-500/40'
+                        ? 'neu-btn-gold'
+                        : 'neu-inset text-slate-200 hover:border-amber-500/40'
                     }`}
                   >
                     {fee === 0 ? 'FREE' : fee >= 1000 ? `${fee / 1000}K` : `${fee}`}
@@ -154,8 +201,8 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                       setEntryFee(sanitizeEntryFee(Number(raw), maxAllowed));
                     }
                   }}
-                  placeholder={`Custom stake (0 – ${maxAllowed.toLocaleString()})`}
-                  className="flex-1 px-3 py-2 rounded-xl bg-[#07150f] border border-white/15 text-xs font-mono-tabular text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                  placeholder={`Custom stake (0 to ${maxAllowed.toLocaleString()})`}
+                  className="flex-1 px-3 py-2 rounded-xl neu-inset text-xs font-mono-tabular text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
                 />
                 <button
                   type="button"
@@ -165,30 +212,25 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                     setEntryFee(allIn);
                     setCustomStakeInput(String(allIn));
                   }}
-                  className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-[11px] font-bold text-amber-300 disabled:opacity-40"
+                  className="px-3 py-2 rounded-xl neu-surface text-[11px] font-bold text-amber-300 disabled:opacity-40"
                 >
                   MAX
                 </button>
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-[#07150f] border border-white/10 text-xs text-slate-300 leading-relaxed flex items-center justify-between gap-2">
+            <div className="p-3 rounded-xl neu-inset text-xs text-slate-300 leading-relaxed flex items-center gap-2.5">
+              <Cpu className="w-4 h-4 text-amber-300 shrink-0" />
               <span>
-                {wsStatus === 'connected'
-                  ? 'Live matchmaking pairs online players by stake & Elo rating.'
-                  : 'Use Mabar Online Rooms for instant cross-device invites.'}
+                Quick Match pairs you randomly against a Pro Tour AI Master (Elo 1920 to 2340) with live coin &amp; Elo stakes.
               </span>
-              {serverStats && (
-                <span className="font-mono-tabular text-[11px] text-emerald-300 shrink-0">
-                  {serverStats.onlinePlayers} online
-                </span>
-              )}
             </div>
 
             <button
               type="button"
-              onClick={handleStartSearch}
-              className="w-full py-3 rounded-xl neu-btn-emerald font-bold text-sm flex items-center justify-center gap-2"
+              data-testid="quickmatch-find-btn"
+              onClick={handleFindOpponent}
+              className="w-full py-3 rounded-2xl neu-btn-emerald font-bold text-sm flex items-center justify-center gap-2"
             >
               <Zap className="w-4 h-4" />
               <span>Find Opponent</span>
@@ -207,29 +249,69 @@ export const QuickMatchModal: React.FC<QuickMatchModalProps> = ({
                 <Users className="w-3.5 h-3.5" />
                 <span>
                   Browse Open Mabar Tables
-                  {serverStats && serverStats.openRoomsCount > 0 ? ` (${serverStats.openRoomsCount})` : ''}
+                  {openRoomsCount > 0 ? ` (${openRoomsCount})` : ''}
                 </span>
               </button>
             )}
           </div>
-        ) : (
-          <div className="py-4 text-center space-y-4">
-            <Loader2 className="w-10 h-10 text-amber-400 animate-spin mx-auto" />
+        )}
+
+        {phase === 'searching' && (
+          <div className="py-6 text-center space-y-4">
+            <Loader2 className="w-11 h-11 text-amber-400 animate-spin mx-auto" />
             <div className="space-y-1">
-              <div className="text-base font-bold text-white">Searching Opponent...</div>
+              <div className="text-base font-bold text-white">Matching Random Pro Opponent...</div>
               <div className="text-xs text-slate-400 font-mono-tabular">
-                Elapsed {elapsed}s · Stake {resolvedFee === 0 ? 'FREE' : `${resolvedFee.toLocaleString()} Coins`}
+                {variant === '9ball' ? '9 Ball' : '8 Ball'} · Stake{' '}
+                {resolvedFee === 0 ? 'FREE' : `${resolvedFee.toLocaleString()} Coins`}
               </div>
             </div>
-            <p className="text-[11px] text-emerald-200/80">
-              Tip: Invite a friend or open a second browser tab via Mabar Online for instant live match!
-            </p>
             <button
               type="button"
               onClick={handleCancel}
-              className="w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold text-sm"
+              className="w-full py-2.5 rounded-xl neu-surface text-slate-200 font-semibold text-sm"
             >
               Cancel Search
+            </button>
+          </div>
+        )}
+
+        {phase === 'matched' && matchedOpponent && (
+          <div
+            data-testid="quickmatch-matched-card"
+            className="py-4 text-center space-y-3"
+          >
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-700/85 border border-sky-300/60 text-white text-[11px] font-bold">
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              <span>OPPONENT LOCKED IN</span>
+            </div>
+            <div className="neu-surface rounded-2xl p-4 flex flex-col items-center gap-2">
+              <PlayerAvatar
+                avatarId={matchedOpponent.avatar}
+                frameId={matchedOpponent.frame}
+                username={matchedOpponent.username}
+                size="lg"
+                online
+              />
+              <div className="text-base font-bold text-white">{matchedOpponent.username}</div>
+              <div className="flex items-center gap-2 text-xs font-mono-tabular text-amber-300">
+                <Shield className="w-3.5 h-3.5" />
+                <span>Elo {matchedOpponent.rating} · Lv.{matchedOpponent.level}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (launchTimerRef.current) window.clearTimeout(launchTimerRef.current);
+                onStartQuickMatch({
+                  variant,
+                  entryFee: resolvedFee,
+                  opponent: matchedOpponent,
+                });
+              }}
+              className="w-full py-3 rounded-2xl neu-btn-gold font-bold text-sm"
+            >
+              Entering Arena...
             </button>
           </div>
         )}

@@ -132,6 +132,30 @@ service cloud.firestore {
         && isValidIsoTimestamp(data.expiresAt);
     }
 
+    function isValidRoomInvite(data, inviteId) {
+      return data.keys().hasAll([
+          'inviteId', 'roomId', 'roomCode', 'hostId', 'hostName', 'hostAvatar',
+          'targetUid', 'entryFee', 'gameVariant', 'matchFormat', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'inviteId', 'roomId', 'roomCode', 'hostId', 'hostName', 'hostAvatar',
+          'targetUid', 'entryFee', 'gameVariant', 'matchFormat', 'status', 'createdAt'
+        ])
+        && data.inviteId == inviteId && isValidId(data.inviteId)
+        && isValidId(data.roomId) && data.roomId.size() <= 64
+        && data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]+$')
+        && isValidId(data.hostId)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 32
+        && data.hostAvatar is string && data.hostAvatar.size() >= 1 && data.hostAvatar.size() <= 64
+        && isValidId(data.targetUid)
+        && data.hostId != data.targetUid
+        && data.entryFee is int && data.entryFee >= 0 && data.entryFee <= 100000
+        && data.gameVariant in ['8ball', '9ball']
+        && data.matchFormat in ['1v1', '2v2']
+        && data.status in ['pending', 'accepted', 'declined']
+        && isValidIsoTimestamp(data.createdAt);
+    }
+
     function isValidMatch(data, matchId) {
       return data.keys().hasAll(['matchId', 'playerA', 'playerB', 'gameMode', 'currentTurn', 'status', 'winnerId', 'createdAt'])
         && data.keys().hasOnly(['matchId', 'playerA', 'playerB', 'playerA2', 'playerB2', 'participants', 'gameMode', 'gameVariant', 'matchFormat', 'currentTurn', 'status', 'winnerId', 'createdAt', 'endedAt', 'entryFee', 'seq', 'winReason', 'balls', 'rules', 'lastAction'])
@@ -196,10 +220,10 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Public Player Profiles (zero PII)
+    // Public Player Profiles (zero PII; list strictly enforces valid profile shape for Friend Recommendations & Leaderboard)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.uid is string && resource.data.level is int && resource.data.level >= 1;
 
       allow create: if isOwner(userId)
         && isValidId(userId)
@@ -234,11 +258,12 @@ service cloud.firestore {
             && incoming().coins <= existing().coins + 5000
             && incoming().dailyStreak <= existing().dailyStreak + 1
           )
-          // Action 4: Match settlement sync (bounded progression)
+          // Action 4: Match settlement sync (bounded progression, supports level-up XP reset)
           || (
             incoming().diff(existing()).affectedKeys().hasOnly(['level', 'xp', 'coins', 'rating', 'wins', 'losses', 'matches', 'updatedAt'])
             && incoming().matches == existing().matches + 1
-            && incoming().xp >= existing().xp && incoming().xp <= existing().xp + 500
+            && incoming().level >= existing().level && incoming().level <= existing().level + 5
+            && (incoming().level > existing().level || (incoming().xp >= existing().xp && incoming().xp <= existing().xp + 500))
             && incoming().coins <= existing().coins + 400000
             && incoming().rating >= existing().rating - 64 && incoming().rating <= existing().rating + 64
           )
@@ -260,7 +285,7 @@ service cloud.firestore {
 
     // Friends
     match /friends/{friendshipId} {
-      allow get: if isSignedIn() && isValidId(friendshipId) && (existing().userId == request.auth.uid || existing().friendId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(friendshipId) && (resource == null || existing().userId == request.auth.uid || existing().friendId == request.auth.uid);
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.friendId == request.auth.uid);
 
       allow create: if isSignedIn()
@@ -284,10 +309,15 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(friendshipId) && (existing().userId == request.auth.uid || existing().friendId == request.auth.uid);
     }
 
-    // Private Rooms (1v1 cap 2, or 2v2 cap 4; strict participant-only list)
+    // Private Rooms (1v1 cap 2, or 2v2 cap 4; resource == null allowed on get so collision/code checks succeed cleanly)
     match /rooms/{roomId} {
-      allow get: if isSignedIn() && isValidId(roomId) && (isRoomParticipant(existing()) || existing().status == 'waiting');
-      allow list: if isSignedIn() && (resource.data.hostId == request.auth.uid || resource.data.guestId == request.auth.uid || ('participants' in resource.data && resource.data.participants is list && request.auth.uid in resource.data.participants));
+      allow get: if isSignedIn() && isValidId(roomId) && (resource == null || isRoomParticipant(existing()) || existing().status == 'waiting');
+      allow list: if isSignedIn() && (
+        resource.data.status == 'waiting'
+        || resource.data.hostId == request.auth.uid
+        || resource.data.guestId == request.auth.uid
+        || ('participants' in resource.data && resource.data.participants is list && request.auth.uid in resource.data.participants)
+      );
 
       allow create: if isSignedIn()
         && isValidId(roomId)
@@ -353,9 +383,39 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Cross-Device Mabar Room Invites
+    match /room_invites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId) && (resource == null || existing().targetUid == request.auth.uid || existing().hostId == request.auth.uid);
+      allow list: if isSignedIn() && (resource.data.targetUid == request.auth.uid || resource.data.hostId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(inviteId)
+        && isValidRoomInvite(incoming(), inviteId)
+        && incoming().hostId == request.auth.uid
+        && incoming().targetUid != request.auth.uid
+        && incoming().status == 'pending'
+        && exists(/databases/$(database)/documents/rooms/$(incoming().roomId))
+        && get(/databases/$(database)/documents/rooms/$(incoming().roomId)).data.hostId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && isValidId(inviteId)
+        && isValidRoomInvite(incoming(), inviteId)
+        && existing().status == 'pending'
+        && request.auth.uid == existing().targetUid
+        && incoming().status in ['accepted', 'declined']
+        && incoming().hostId == existing().hostId
+        && incoming().targetUid == existing().targetUid
+        && incoming().roomId == existing().roomId
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+
+      allow delete: if isSignedIn() && isValidId(inviteId) && (existing().hostId == request.auth.uid || existing().targetUid == request.auth.uid);
+    }
+
     // Matches (1v1 or 2v2 up to 4 seats)
     match /matches/{matchId} {
-      allow get: if isSignedIn() && isValidId(matchId) && isMatchParticipant(existing());
+      allow get: if isSignedIn() && isValidId(matchId) && (resource == null || isMatchParticipant(existing()));
       allow list: if isSignedIn() && (resource.data.playerA == request.auth.uid || resource.data.playerB == request.auth.uid || ('participants' in resource.data && resource.data.participants is list && request.auth.uid in resource.data.participants));
 
       allow create: if isSignedIn()

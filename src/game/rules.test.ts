@@ -152,7 +152,7 @@ test('9-ball foul on hitting wrong lowest ball respots pocketed 9-ball and grant
   assert.equal(next.currentTurn, 'B');
   assert.equal(next.ballInHand, true);
   assert.equal(nine.pocketed, false);
-  assert.ok(next.foulReason?.includes('1-ball'));
+  assert.ok(next.foulReason?.includes('ball 1'));
 });
 
 test('9-ball legal combo pocketing 9-ball after hitting lowest ball wins immediately', () => {
@@ -208,4 +208,42 @@ test('2v2 alternating doubles rotates seats 0 -> 1 -> 2 -> 3 -> 0 across turns',
   assert.equal(rules.activeSeatIndex, 0);
   assert.equal(rules.currentTurn, 'A');
 });
+
+test('evaluateTurnTimeout passes turn cleanly in 1v1 and rotates seats in 2v2', async () => {
+  const { evaluateTurnTimeout } = await import('./rules.ts');
+  const base1v1 = {
+    ...createInitialRulesState('A', '8ball', '1v1'),
+    ballInHand: true,
+    headstringOnly: true,
+  };
+  const next1v1 = evaluateTurnTimeout(base1v1);
+  assert.equal(next1v1.currentTurn, 'B');
+  assert.equal(next1v1.activeSeatIndex, 1);
+  assert.equal(next1v1.ballInHand, false);
+  assert.equal(next1v1.headstringOnly, false);
+  assert.equal(next1v1.isBreakShot, true);
+  assert.equal(next1v1.turnNumber, base1v1.turnNumber + 1);
+
+  const base2v2 = {
+    ...createInitialRulesState('A', '8ball', '2v2'),
+    isBreakShot: false,
+    phase: 'open' as const,
+  };
+  const s1 = evaluateTurnTimeout(base2v2);
+  assert.equal(s1.activeSeatIndex, 1);
+  assert.equal(s1.currentTurn, 'B');
+  const s2 = evaluateTurnTimeout(s1);
+  assert.equal(s2.activeSeatIndex, 2);
+  assert.equal(s2.currentTurn, 'A');
+  const s3 = evaluateTurnTimeout(s2);
+  assert.equal(s3.activeSeatIndex, 3);
+  assert.equal(s3.currentTurn, 'B');
+  const s4 = evaluateTurnTimeout(s3);
+  assert.equal(s4.activeSeatIndex, 0);
+  assert.equal(s4.currentTurn, 'A');
+
+  const over = { ...s4, phase: 'gameover' as const, winner: 'A' as const };
+  assert.deepEqual(evaluateTurnTimeout(over), over);
+});
+
 

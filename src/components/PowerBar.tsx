@@ -85,7 +85,7 @@ export const PowerBar: React.FC<PowerBarProps> = ({
             ? 'bg-rose-950/90 border-rose-400/70 text-rose-200'
             : isMaxBreak
               ? 'bg-rose-950/90 border-rose-400 text-rose-200'
-              : 'bg-[#081911]/95 border-amber-400/40 text-amber-300'
+              : 'bg-[#0c1e4d]/95 border-white/30 text-yellow-300'
         }`}
       >
         {isCancelZone ? 'ABORT' : isMaxBreak ? 'MAX' : `${pct}%`}
@@ -123,7 +123,7 @@ export const PowerBar: React.FC<PowerBarProps> = ({
             ? 'bg-slate-900/60 border-slate-700/60 opacity-45 cursor-not-allowed'
             : isCancelZone
               ? 'bg-gradient-to-b from-rose-950/80 to-[#040d09] border-rose-400/70'
-              : 'bg-gradient-to-b from-[#071610] to-[#040d09] border-amber-400/55'
+              : 'bg-gradient-to-b from-[#122b6e] to-[#081436] border-white/40'
         }`}
       >
         {/* Meter Fill */}
@@ -134,10 +134,10 @@ export const PowerBar: React.FC<PowerBarProps> = ({
             background: isCancelZone
               ? 'rgba(244, 63, 94, 0.5)'
               : pct > 78
-                ? 'linear-gradient(to bottom, #f59e0b, #ef4444)'
+                ? 'linear-gradient(to bottom, #facc15, #ef4444)'
                 : pct > 42
-                  ? 'linear-gradient(to bottom, #10b981, #fbbf24)'
-                  : 'linear-gradient(to bottom, #34d399, #10b981)',
+                  ? 'linear-gradient(to bottom, #38bdf8, #facc15)'
+                  : 'linear-gradient(to bottom, #60a5fa, #2563eb)',
           }}
         />
 

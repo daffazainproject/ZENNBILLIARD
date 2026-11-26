@@ -62,7 +62,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     setSavedMsg(null);
     const trimmed = username.trim();
     if (!/^[a-zA-Z0-9_ .-]{2,24}$/.test(trimmed)) {
-      setError('Username must be 2–24 characters using letters, numbers, spaces, _, ., or -.');
+      setError('Username must be 2 to 24 characters using letters, numbers, spaces, underscore, period, or hyphen.');
       return;
     }
     setSaving(true);
@@ -82,7 +82,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Player Profile"
-        className="w-full max-w-2xl bg-[#0b2117] border border-amber-500/35 rounded-2xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-2xl bg-[#102660] border-2 border-white/25 rounded-3xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
       >
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <h2 className="font-display text-xl font-bold text-amber-300">Player Profile</h2>
@@ -97,14 +97,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
         </div>
 
         {/* Top Summary */}
-        <div className="flex flex-wrap items-center gap-4 p-4 rounded-xl bg-[#07150f] border border-white/10">
+        <div className="flex flex-wrap items-center gap-4 p-4 rounded-xl bg-[#0c1e4d] border border-white/15">
           <PlayerAvatar avatarId={avatar} frameId={profile.frame} username={profile.username} size="xl" />
           <div className="flex-1 min-w-[180px] space-y-1">
             <div className="text-lg font-bold text-white">{profile.username}</div>
-            <div className="text-xs font-mono-tabular text-slate-400">
+            <div className="text-xs font-mono-tabular text-blue-200">
               {profile.playerId} · Level {profile.level} · {profile.xp} XP
             </div>
-            <div className="text-xs font-mono-tabular text-amber-300">
+            <div className="text-xs font-mono-tabular text-yellow-300">
               Elo Rating: {profile.rating}
             </div>
           </div>
@@ -112,21 +112,21 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 
         {/* Career Stats Grid */}
         <div className="grid grid-cols-4 gap-2.5 text-center">
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400">Wins</div>
-            <div className="font-mono-tabular text-lg font-bold text-emerald-300">{profile.wins}</div>
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200">Wins</div>
+            <div className="font-mono-tabular text-lg font-bold text-sky-300">{profile.wins}</div>
           </div>
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400">Losses</div>
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200">Losses</div>
             <div className="font-mono-tabular text-lg font-bold text-rose-300">{profile.losses}</div>
           </div>
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400">Matches</div>
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200">Matches</div>
             <div className="font-mono-tabular text-lg font-bold text-white">{profile.matches}</div>
           </div>
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400">Win Rate</div>
-            <div className="font-mono-tabular text-lg font-bold text-amber-300">{winRate}%</div>
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200">Win Rate</div>
+            <div className="font-mono-tabular text-lg font-bold text-yellow-300">{winRate}%</div>
           </div>
         </div>
 
@@ -142,7 +142,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               maxLength={24}
-              className="w-full px-3.5 py-2 rounded-lg bg-[#07150f] border border-white/15 text-sm text-white focus:outline-none focus:border-amber-400"
+              className="w-full px-3.5 py-2 rounded-xl bg-[#0c1e4d] border border-white/20 text-sm text-white focus:outline-none focus:border-yellow-400"
             />
           </div>
 
@@ -176,7 +176,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           <button
             type="submit"
             disabled={saving}
-            className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
+            className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 border border-white/20 text-white text-xs font-bold flex items-center gap-1.5"
           >
             <Check className="w-4 h-4" />
             <span>{saving ? 'Saving...' : 'Save Profile'}</span>
@@ -195,7 +195,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               {history.map((m) => (
                 <div
                   key={m.matchId}
-                  className="flex items-center justify-between p-2.5 rounded-lg bg-[#07150f] border border-white/10 text-xs"
+                  className="flex items-center justify-between p-2.5 rounded-xl bg-[#0c1e4d] border border-white/15 text-xs"
                 >
                   <div className="flex items-center gap-2.5">
                     <span

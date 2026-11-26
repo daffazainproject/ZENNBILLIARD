@@ -44,6 +44,9 @@ export interface BilliardCanvasProps {
   isBreakShot: boolean;
   gameVariant?: GameVariant;
   targetBallNumber?: number | null;
+  showAiAimGuide?: boolean;
+  aiTargetBallId?: number | null;
+  isBotTurn?: boolean;
   equippedCueId: string;
   equippedTableId: string;
   equippedEffectId: string;
@@ -71,6 +74,9 @@ export const BilliardCanvas: React.FC<BilliardCanvasProps> = ({
   isBreakShot,
   gameVariant = '8ball',
   targetBallNumber = null,
+  showAiAimGuide = false,
+  aiTargetBallId = null,
+  isBotTurn = false,
   equippedCueId,
   equippedTableId,
   equippedEffectId,
@@ -102,6 +108,9 @@ export const BilliardCanvas: React.FC<BilliardCanvasProps> = ({
     isBreakShot,
     gameVariant,
     targetBallNumber,
+    showAiAimGuide,
+    aiTargetBallId,
+    isBotTurn,
     equippedCueId,
     equippedTableId,
     equippedEffectId,
@@ -123,6 +132,9 @@ export const BilliardCanvas: React.FC<BilliardCanvasProps> = ({
     isBreakShot,
     gameVariant,
     targetBallNumber,
+    showAiAimGuide,
+    aiTargetBallId,
+    isBotTurn,
     equippedCueId,
     equippedTableId,
     equippedEffectId,
@@ -418,7 +430,7 @@ export const BilliardCanvas: React.FC<BilliardCanvasProps> = ({
       const hasParticles = particlesRef.current.some((pt) => pt.active);
       const hasPending = pendingEventsRef.current.length > 0;
       const isIdle = !p.isSimulating && !hasParticles && !hasPending && strikeFlashRef.current === 0;
-      const sig = `${canvas.width}x${canvas.height}|${tableItem.id}|${cueItem.id}|${effectItem.id}|${p.settings.graphicsQuality}|${p.settings.aimGuide || 'pro'}|${p.aimAngle.toFixed(4)}|${p.power.toFixed(3)}|${p.spinX.toFixed(2)}|${p.spinY.toFixed(2)}|${p.canShoot}|${p.ballInHand}|${p.headstringOnly}|${p.currentGroup}|${p.isBreakShot}|${p.gameVariant}|${p.targetBallNumber}|${ballHash.toFixed(2)}|${dragStateRef.current.mode}`;
+      const sig = `${canvas.width}x${canvas.height}|${tableItem.id}|${cueItem.id}|${effectItem.id}|${p.settings.graphicsQuality}|${p.settings.aimGuide || 'pro'}|${p.aimAngle.toFixed(4)}|${p.power.toFixed(3)}|${p.spinX.toFixed(2)}|${p.spinY.toFixed(2)}|${p.canShoot}|${p.showAiAimGuide}|${p.aiTargetBallId}|${p.isBotTurn}|${p.ballInHand}|${p.headstringOnly}|${p.currentGroup}|${p.isBreakShot}|${p.gameVariant}|${p.targetBallNumber}|${ballHash.toFixed(2)}|${dragStateRef.current.mode}`;
 
       if (isIdle && sig === lastRenderSigRef.current) {
         rafId = requestAnimationFrame(render);
@@ -738,8 +750,23 @@ export const BilliardCanvas: React.FC<BilliardCanvasProps> = ({
         ctx.restore();
       }
 
+      // Highlight AI planned target object ball subtly during AI aiming preview
+      if (p.showAiAimGuide && p.aiTargetBallId && !p.isSimulating) {
+        const aiTarget = balls.find((b) => !b.pocketed && b.id === p.aiTargetBallId);
+        if (aiTarget) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
+          ctx.lineWidth = 2.6;
+          ctx.setLineDash([5, 3]);
+          ctx.beginPath();
+          ctx.arc(aiTarget.x, aiTarget.y, BALL_RADIUS + 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
       // 7. Crisp Aiming Sight Lines & Full-Length Luxury Cue Stick
-      if (cue && !cue.pocketed && !p.isSimulating && (p.canShoot || p.power > 0)) {
+      if (cue && !cue.pocketed && !p.isSimulating && (p.canShoot || p.showAiAimGuide || p.power > 0)) {
         const cueStats = getCueStats(p.equippedCueId);
         const isProGuide = (p.settings.aimGuide || 'pro') === 'pro';
         const targetGuideLen = isProGuide

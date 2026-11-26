@@ -34,10 +34,10 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   return (
     <div className="relative inline-flex shrink-0">
       <div
-        className={`${dims} rounded-full overflow-hidden flex items-center justify-center bg-[#0c261a] font-bold text-amber-200`}
+        className={`${dims} rounded-full overflow-hidden flex items-center justify-center bg-[#142d6e] font-bold text-yellow-200`}
         style={{
           border: `2.5px solid ${borderColor}`,
-          boxShadow: `0 0 0 2px rgba(7, 21, 15, 0.9)`,
+          boxShadow: `0 0 0 2px rgba(12, 30, 77, 0.9)`,
         }}
       >
         {!imgError && src ? (
@@ -55,8 +55,8 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       {online !== undefined && (
         <span
           aria-label={online ? 'Online' : 'Offline'}
-          className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#07150f] ${
-            online ? 'bg-emerald-400' : 'bg-slate-500'
+          className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#0c1e4d] ${
+            online ? 'bg-sky-400' : 'bg-slate-400'
           }`}
         />
       )}

@@ -1,12 +1,17 @@
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
   setDoc,
   updateDoc,
+  where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { sanitizeEntryFee } from '../game/constants.ts';
+import { sanitizeEntryFee, TURN_DURATION_MS } from '../game/constants.ts';
 import { createInitialRulesState, createRackForVariant } from '../game/rack.ts';
 import type {
   BallState,
@@ -50,7 +55,7 @@ export interface FirestoreRoomDoc {
 }
 
 export interface FirestoreMatchAction {
-  type: 'init' | 'aim' | 'place_cue_ball' | 'shot' | 'turn_resolved' | 'concede' | 'chat';
+  type: 'init' | 'aim' | 'place_cue_ball' | 'shot' | 'turn_resolved' | 'turn_timeout' | 'concede' | 'chat';
   actorSlot: PlayerSlot;
   seq: number;
   angle?: number;
@@ -62,6 +67,10 @@ export interface FirestoreMatchAction {
   y?: number;
   cueBallX?: number;
   cueBallY?: number;
+  targetBallId?: number;
+  aiReasonEn?: string;
+  aiReasonId?: string;
+  turnDeadlineAt?: number;
   text?: string;
   emote?: string;
   senderUid?: string;
@@ -113,6 +122,47 @@ export function buildBotParticipant(uid: string, name: string, avatar: string): 
 
 export function isFirebaseSessionActive(): boolean {
   return Boolean(auth.currentUser);
+}
+
+export function parseRoomErrorMessage(
+  err: unknown,
+  context?: {
+    isBackendAvailable?: boolean;
+    status?: number;
+    dataError?: string;
+    hasFirebaseUser?: boolean;
+  },
+): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  let parsedError = raw;
+  let pathInfo = '';
+  try {
+    const obj = JSON.parse(raw) as { error?: string; path?: string };
+    if (obj && typeof obj.error === 'string') {
+      parsedError = obj.error;
+      pathInfo = obj.path ? ` (${obj.path})` : '';
+    }
+  } catch {
+    // Plain error message
+  }
+
+  const lower = parsedError.toLowerCase();
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return `Database rule rejected access${pathInfo}. Please sign in with Google again or verify Firestore rules.`;
+  }
+  if (lower.includes('unauthenticated') || lower.includes('firebase session not active') || context?.status === 401) {
+    return 'Session authentication expired. Please sign in with Google again or reload to refresh your session.';
+  }
+  if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('failed to fetch') || lower.includes('network')) {
+    return 'Network connection to the server or database failed. Check your internet connection and retry.';
+  }
+  if (context?.dataError) {
+    return context.dataError;
+  }
+  if (context && context.isBackendAvailable === false && !context.hasFirebaseUser) {
+    return 'Static hosting requires Google Sign In to create cross device Mabar rooms.';
+  }
+  return parsedError || 'Unable to create room due to an unexpected error.';
 }
 
 export async function fetchFirestoreParticipant(uid: string): Promise<FirestoreParticipant> {
@@ -232,22 +282,35 @@ export async function createFirestoreRoomDirectly(params: {
   const user = auth.currentUser;
   if (!user) throw new Error('Firebase session not active');
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let roomCode = '';
-  for (let i = 0; i < 6; i++) {
-    roomCode += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
   const matchFormat: MatchFormat = params.matchFormat === '2v2' ? '2v2' : '1v1';
-  await mirrorCreatedRoomToFirestore({
-    roomCode,
-    hostId: user.uid,
-    entryFee: params.entryFee,
-    gameVariant: params.gameVariant,
-    matchFormat,
-  });
+  let createdCode = '';
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let candidate = '';
+    for (let i = 0; i < 6; i++) {
+      candidate += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    const ok = await mirrorCreatedRoomToFirestore({
+      roomCode: candidate,
+      hostId: user.uid,
+      entryFee: params.entryFee,
+      gameVariant: params.gameVariant,
+      matchFormat,
+    });
+    if (ok) {
+      createdCode = candidate;
+      break;
+    }
+  }
+
+  if (!createdCode) {
+    throw new Error('Could not reserve a unique Firestore room code after multiple attempts.');
+  }
+
   const host = await fetchFirestoreParticipant(user.uid);
   return {
-    roomId: `room_${roomCode}`,
-    roomCode,
+    roomId: `room_${createdCode}`,
+    roomCode: createdCode,
     hostId: user.uid,
     guestId: null,
     entryFee: params.entryFee,
@@ -261,6 +324,167 @@ export async function createFirestoreRoomDirectly(params: {
     guest: null,
     isFirestoreBridged: true,
   };
+}
+
+export interface FirestoreOpenRoomSummary {
+  roomId: string;
+  roomCode: string;
+  entryFee: number;
+  gameVariant: GameVariant;
+  matchFormat: MatchFormat;
+  seatsCount: number;
+  maxSeats: number;
+  createdAt: number;
+  host: {
+    username: string;
+    avatar: string;
+    frame: string;
+    rating: number;
+    online: boolean;
+  } | null;
+}
+
+export async function listOpenFirestoreRooms(): Promise<FirestoreOpenRoomSummary[]> {
+  if (!auth.currentUser) return [];
+  const path = 'rooms';
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'rooms'), where('status', '==', 'waiting'), limit(25)),
+    );
+    const now = Date.now();
+    const summaries: FirestoreOpenRoomSummary[] = [];
+
+    for (const d of snap.docs) {
+      const data = d.data() as FirestoreRoomDoc;
+      if (!data.roomCode || !data.hostId) continue;
+      if (new Date(data.expiresAt).getTime() < now) continue;
+      const fmt: MatchFormat = data.matchFormat === '2v2' ? '2v2' : '1v1';
+      const maxSeats = fmt === '2v2' ? 4 : 2;
+      const participants = Array.isArray(data.participants) && data.participants.length > 0
+        ? data.participants
+        : [data.hostId, ...(data.guestId ? [data.guestId] : [])];
+      if (participants.length >= maxSeats) continue;
+
+      const host = await fetchFirestoreParticipant(data.hostId).catch(() => null);
+      summaries.push({
+        roomId: data.roomId,
+        roomCode: data.roomCode,
+        entryFee: data.entryFee || 0,
+        gameVariant: data.gameVariant === '9ball' ? '9ball' : '8ball',
+        matchFormat: fmt,
+        seatsCount: participants.length,
+        maxSeats,
+        createdAt: new Date(data.createdAt).getTime() || now,
+        host: host
+          ? {
+              username: host.username,
+              avatar: host.avatar,
+              frame: host.frame,
+              rating: host.rating,
+              online: true,
+            }
+          : null,
+      });
+    }
+
+    return summaries.sort((a, b) => b.createdAt - a.createdAt);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export interface FirestoreRoomInvite {
+  inviteId: string;
+  roomId: string;
+  roomCode: string;
+  hostId: string;
+  hostName: string;
+  hostAvatar: string;
+  toUid: string;
+  entryFee: number;
+  gameVariant: GameVariant;
+  matchFormat: MatchFormat;
+  status: 'pending' | 'accepted' | 'dismissed';
+  createdAt: string;
+}
+
+export async function sendFirestoreRoomInvite(params: {
+  roomId: string;
+  roomCode: string;
+  hostProfile: UserProfile;
+  toUid: string;
+  entryFee: number;
+  gameVariant?: GameVariant;
+  matchFormat?: MatchFormat;
+}): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== params.hostProfile.uid || !params.toUid) return false;
+  const inviteId = `inv_${params.roomCode}_${params.toUid.slice(0, 16)}_${Date.now().toString(36)}`;
+  const path = `room_invites/${inviteId}`;
+  const docData: FirestoreRoomInvite = {
+    inviteId,
+    roomId: params.roomId,
+    roomCode: params.roomCode,
+    hostId: user.uid,
+    hostName: (params.hostProfile.username || 'Host').slice(0, 32),
+    hostAvatar: (params.hostProfile.avatar || 'avatar_ace').slice(0, 64),
+    toUid: params.toUid,
+    entryFee: sanitizeEntryFee(params.entryFee),
+    gameVariant: params.gameVariant === '9ball' ? '9ball' : '8ball',
+    matchFormat: params.matchFormat === '2v2' ? '2v2' : '1v1',
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await setDoc(doc(db, 'room_invites', inviteId), docData);
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeFirestoreRoomInvites(
+  targetUid: string,
+  onInvite: (invite: FirestoreRoomInvite) => void,
+): Unsubscribe {
+  if (!auth.currentUser || !targetUid) return () => {};
+  const q = query(
+    collection(db, 'room_invites'),
+    where('toUid', '==', targetUid),
+    where('status', '==', 'pending'),
+    limit(10),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const recentCutoff = Date.now() - 1000 * 60 * 15;
+      for (const d of snap.docs) {
+        const inv = d.data() as FirestoreRoomInvite;
+        const ts = new Date(inv.createdAt).getTime();
+        if (Number.isFinite(ts) && ts >= recentCutoff) {
+          onInvite(inv);
+          break;
+        }
+      }
+    },
+    () => {
+      // Non-fatal subscription warning
+    },
+  );
+}
+
+export async function respondFirestoreRoomInvite(
+  inviteId: string,
+  status: 'accepted' | 'dismissed',
+): Promise<void> {
+  if (!auth.currentUser || !inviteId) return;
+  const path = `room_invites/${inviteId}`;
+  try {
+    await updateDoc(doc(db, 'room_invites', inviteId), { status });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
 }
 
 export async function joinRoomViaFirestore(
@@ -293,7 +517,7 @@ export async function joinRoomViaFirestore(
     return {
       ok: false,
       code: 'AUTH_REQUIRED',
-      error: 'Sign in with Google to join cross-server room codes.',
+      error: 'Sign in with Google to join cross server room codes.',
     };
   }
 
@@ -495,6 +719,11 @@ export async function startFirestoreMatch(
   const roomPath = `rooms/${roomId}`;
 
   const nowIso = new Date().toISOString();
+  const initialDeadline = Date.now() + TURN_DURATION_MS + 1800;
+  const initialRules: MatchRulesState = {
+    ...createInitialRulesState('A', gameVariant, matchFormat),
+    turnDeadlineAt: initialDeadline,
+  };
   const initialMatch: FirestoreMatchDoc = {
     matchId,
     playerA: pA,
@@ -513,11 +742,12 @@ export async function startFirestoreMatch(
     seq: 1,
     winReason: '',
     balls: createRackForVariant(gameVariant),
-    rules: createInitialRulesState('A', gameVariant, matchFormat),
+    rules: initialRules,
     lastAction: {
       type: 'init',
       actorSlot: 'A',
       seq: 1,
+      turnDeadlineAt: initialDeadline,
       timestamp: Date.now(),
     },
   };

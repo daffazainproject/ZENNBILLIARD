@@ -27,6 +27,24 @@ export function getPlayerGroup(rules: MatchRulesState, player: PlayerSlot): Ball
   return player === 'A' ? rules.groupA : rules.groupB;
 }
 
+/**
+ * Pure deterministic transition when a player's 30-second turn clock expires before shooting.
+ */
+export function evaluateTurnTimeout(prev: MatchRulesState): MatchRulesState {
+  if (prev.phase === 'gameover') return prev;
+  const nextTurn = advanceTurn(prev, true);
+  return {
+    ...prev,
+    currentTurn: nextTurn.currentTurn,
+    activeSeatIndex: nextTurn.activeSeatIndex,
+    ballInHand: false,
+    headstringOnly: false,
+    foulReason: null,
+    lastEventMessage: 'Turn time expired! Turn passes.',
+    turnNumber: prev.turnNumber + 1,
+  };
+}
+
 function countRemaining(balls: BallState[], suit: 'solid' | 'stripe'): number {
   return balls.filter((b) => !b.pocketed && b.group === suit).length;
 }
@@ -92,9 +110,9 @@ function evaluateNineBallOutcome(
     next.isBreakShot = false;
     let breakFoul: string | null = null;
     if (cuePocketed) {
-      breakFoul = 'Scratch on the 9-Ball break! Ball in hand.';
+      breakFoul = 'Scratch on the 9 Ball break! Ball in hand.';
     } else if (telemetry.firstContactBallId !== 1) {
-      breakFoul = 'Foul on break! Must hit the 1-ball first.';
+      breakFoul = 'Foul on break! Must hit ball 1 first.';
     } else if (objectPocketedIds.length === 0 && telemetry.cushionHitCount < 4) {
       breakFoul = 'Illegal break (fewer than 4 rails hit). Ball in hand.';
     }
@@ -119,7 +137,7 @@ function evaluateNineBallOutcome(
       else next.pottedCountB += objectPocketedIds.length;
       next.phase = 'gameover';
       next.winner = shooter;
-      next.winReason = '9-Ball pocketed on a legal break! Victory!';
+      next.winReason = '9 Ball pocketed on a legal break! Victory!';
       next.lastEventMessage = next.winReason;
       next.targetBallNumber = null;
       return next;
@@ -135,13 +153,13 @@ function evaluateNineBallOutcome(
       const tKeep = advanceTurn(prev, false);
       next.currentTurn = tKeep.currentTurn;
       next.activeSeatIndex = tKeep.activeSeatIndex;
-      next.lastEventMessage = `Break successful! Target: ${next.targetBallNumber}-Ball.`;
+      next.lastEventMessage = `Break successful! Target: Ball ${next.targetBallNumber}.`;
     } else {
       const tPass = advanceTurn(prev, true);
       next.currentTurn = tPass.currentTurn;
       next.activeSeatIndex = tPass.activeSeatIndex;
       next.turnNumber += 1;
-      next.lastEventMessage = `Break complete. Target: ${next.targetBallNumber}-Ball.`;
+      next.lastEventMessage = `Break complete. Target: Ball ${next.targetBallNumber}.`;
     }
     return next;
   }
@@ -152,7 +170,7 @@ function evaluateNineBallOutcome(
   } else if (telemetry.firstContactBallId === null) {
     foulReason = 'Foul! Cue ball failed to hit any ball.';
   } else if (telemetry.firstContactBallId !== lowestBefore) {
-    foulReason = `Foul! Must hit the ${lowestBefore}-ball first.`;
+    foulReason = `Foul! Must hit ball ${lowestBefore} first.`;
   } else if (objectPocketedIds.length === 0 && !telemetry.railContactAfterFirstHit) {
     foulReason = 'Foul! No rail contact or ball pocketed after hit.';
   }
@@ -177,7 +195,7 @@ function evaluateNineBallOutcome(
     else next.pottedCountB += objectPocketedIds.length;
     next.phase = 'gameover';
     next.winner = shooter;
-    next.winReason = 'Legal 9-Ball pocket! Victory!';
+    next.winReason = 'Legal 9 Ball pocket! Victory!';
     next.lastEventMessage = next.winReason;
     next.targetBallNumber = null;
     return next;
@@ -194,13 +212,13 @@ function evaluateNineBallOutcome(
     const tKeep = advanceTurn(prev, false);
     next.currentTurn = tKeep.currentTurn;
     next.activeSeatIndex = tKeep.activeSeatIndex;
-    next.lastEventMessage = `Nice shot! Next target: ${next.targetBallNumber}-Ball.`;
+    next.lastEventMessage = `Nice shot! Next target: Ball ${next.targetBallNumber}.`;
   } else {
     const tPass = advanceTurn(prev, true);
     next.currentTurn = tPass.currentTurn;
     next.activeSeatIndex = tPass.activeSeatIndex;
     next.turnNumber += 1;
-    next.lastEventMessage = `Turn passes. Target: ${next.targetBallNumber}-Ball.`;
+    next.lastEventMessage = `Turn passes. Target: Ball ${next.targetBallNumber}.`;
   }
 
   void opponent;
@@ -247,13 +265,13 @@ export function evaluateShotOutcome(
       if (cuePocketed) {
         next.phase = 'gameover';
         next.winner = opponent;
-        next.winReason = 'Scratch while pocketing the 8-ball on the break.';
+        next.winReason = 'Scratch while pocketing the 8 ball on the break.';
         next.lastEventMessage = next.winReason;
         return next;
       }
-      // Standard WPA rule: re-spot 8-ball if pocketed legally on break, play continues
+      // Standard WPA rule: respot 8 ball if pocketed legally on break, play continues
       respotBall(balls, 8);
-      next.lastEventMessage = '8-Ball pocketed on break and re-spotted.';
+      next.lastEventMessage = '8 Ball pocketed on break and respotted.';
     }
 
     if (cuePocketed) {
@@ -322,12 +340,12 @@ export function evaluateShotOutcome(
     const firstGroup = getBallGroup(telemetry.firstContactBallId);
     if (shooterGroup === null) {
       if (firstGroup === 'eight') {
-        foulReason = 'Foul! Cannot hit the 8-ball first on an open table.';
+        foulReason = 'Foul! Cannot hit the 8 ball first on an open table.';
       }
     } else if (shooterRemainingBefore > 0 && firstGroup !== shooterGroup) {
       foulReason = `Foul! Must strike a ${shooterGroup} ball first.`;
     } else if (shooterRemainingBefore === 0 && firstGroup !== 'eight') {
-      foulReason = 'Foul! Must strike the 8-ball first.';
+      foulReason = 'Foul! Must strike the 8 ball first.';
     }
 
     if (!foulReason && objectPocketedCount === 0 && !eightPocketed && !telemetry.railContactAfterFirstHit) {
@@ -341,7 +359,7 @@ export function evaluateShotOutcome(
       if (options.loseOnEarlyEightBall) {
         next.phase = 'gameover';
         next.winner = opponent;
-        next.winReason = '8-Ball pocketed before clearing assigned group.';
+        next.winReason = '8 Ball pocketed before clearing assigned group.';
         next.lastEventMessage = next.winReason;
         return next;
       }
@@ -349,14 +367,14 @@ export function evaluateShotOutcome(
     if (foulReason && options.loseOnEightBallScratch) {
       next.phase = 'gameover';
       next.winner = opponent;
-      next.winReason = `Loss on 8-ball foul (${foulReason})`;
+      next.winReason = `Loss on 8 ball foul (${foulReason})`;
       next.lastEventMessage = next.winReason;
       return next;
     }
     if (!foulReason && shooterGroup !== null && shooterRemainingBefore === 0) {
       next.phase = 'gameover';
       next.winner = shooter;
-      next.winReason = 'Legal 8-ball pocket! Victory!';
+      next.winReason = 'Legal 8 ball pocket! Victory!';
       next.lastEventMessage = next.winReason;
       if (shooter === 'A') next.pottedCountA += 1;
       else next.pottedCountB += 1;
@@ -464,7 +482,7 @@ export function evaluateShotOutcome(
     next.activeSeatIndex = tKeep.activeSeatIndex;
     const rem = countRemaining(balls, shooterGroup);
     next.phase = rem === 0 ? 'eight_ball' : 'assigned';
-    next.lastEventMessage = rem === 0 ? 'Group cleared! Aim for the 8-Ball.' : 'Nice shot! Shoot again.';
+    next.lastEventMessage = rem === 0 ? 'Group cleared! Aim for the 8 Ball.' : 'Nice shot! Shoot again.';
     return next;
   }
 
@@ -476,7 +494,7 @@ export function evaluateShotOutcome(
   const oppGroup = getPlayerGroup(next, tPass.currentTurn);
   if (oppGroup && countRemaining(balls, oppGroup) === 0) {
     next.phase = 'eight_ball';
-    next.lastEventMessage = `Team ${tPass.currentTurn} is on the 8-Ball.`;
+    next.lastEventMessage = `Team ${tPass.currentTurn} is on the 8 Ball.`;
   } else {
     next.lastEventMessage = 'Turn passes.';
   }

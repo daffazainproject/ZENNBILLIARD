@@ -96,28 +96,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={t(lang, 'settings')}
-        className="w-full max-w-lg bg-[#0b2117] border border-amber-500/35 rounded-2xl p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-lg bg-[#102660] border-2 border-white/25 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
       >
-        <div className="flex items-center justify-between border-b border-white/10 pb-3">
-          <h2 className="font-display text-xl font-bold text-amber-300">{t(lang, 'settings')}</h2>
+        <div className="flex items-center justify-between border-b border-white/15 pb-3">
+          <h2 className="font-display text-xl font-bold text-yellow-300">{t(lang, 'settings')}</h2>
           <button
             type="button"
             aria-label="Close Settings"
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300"
+            className="p-1.5 rounded-lg hover:bg-white/10 text-blue-100"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Account & Session Control Card */}
-        <div className="p-4 rounded-2xl bg-[#07150f] border border-emerald-500/25 space-y-3">
+        <div className="p-4 rounded-2xl bg-[#0c1e4d] border border-sky-400/35 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>{t(lang, 'accountControls')}</span>
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-400/30 text-[10px] font-semibold text-emerald-200 flex items-center gap-1">
+            <span className="px-2 py-0.5 rounded-md bg-blue-700/80 border border-white/25 text-[10px] font-semibold text-white flex items-center gap-1">
               <UserCheck className="w-3 h-3" />
               <span>{accountBadge}</span>
             </span>
@@ -206,15 +206,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             return (
               <div
                 key={key}
-                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#07150f] border border-white/10"
+                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0c1e4d] border border-white/15"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="p-2 rounded-lg bg-white/5 text-amber-300 shrink-0">
+                  <div className="p-2 rounded-lg bg-white/10 text-yellow-300 shrink-0">
                     <Icon className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-100">{label}</div>
-                    <div className="text-[11px] text-slate-400 truncate">{hint}</div>
+                    <div className="text-sm font-semibold text-white">{label}</div>
+                    <div className="text-[11px] text-blue-200 truncate">{hint}</div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -222,7 +222,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={handleTestSfx}
-                      className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[10px] font-bold text-amber-200"
+                      className="px-2 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[10px] font-bold text-yellow-200"
                     >
                       {t(lang, 'testAudio')}
                     </button>
@@ -234,7 +234,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     aria-label={label}
                     onClick={() => toggle(key)}
                     className={`relative w-12 h-6 rounded-full transition-colors p-0.5 ${
-                      active ? 'bg-emerald-500' : 'bg-slate-700'
+                      active ? 'bg-blue-500' : 'bg-slate-600'
                     }`}
                   >
                     <span
@@ -251,7 +251,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Aiming Guideline Mode & Sensitivity */}
         <div className="space-y-3">
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10 space-y-2">
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15 space-y-2">
             <span className="flex items-center gap-1.5 text-sm font-semibold text-slate-200">
               <Crosshair className="w-4 h-4 text-amber-300" />
               <span>{t(lang, 'aimGuide')}</span>
@@ -283,7 +283,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10 space-y-2">
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15 space-y-2">
             <div className="flex items-center justify-between text-sm">
               <span className="font-semibold text-slate-200">{t(lang, 'controlSensitivity')}</span>
               <span className="font-mono-tabular text-xs font-bold text-amber-300">
@@ -303,8 +303,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {/* Graphics Quality */}
-            <div className="p-3 rounded-xl bg-[#07150f] border border-white/10 space-y-2">
-              <span className="block text-xs font-semibold text-slate-300">{t(lang, 'graphicsQuality')}</span>
+            <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15 space-y-2">
+              <span className="block text-xs font-semibold text-blue-100">{t(lang, 'graphicsQuality')}</span>
               <div className="grid grid-cols-3 gap-1.5">
                 {(['low', 'medium', 'high'] as const).map((q) => (
                   <button
@@ -316,8 +316,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                     className={`py-1.5 rounded-lg text-xs font-bold capitalize ${
                       settings.graphicsQuality === q
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'bg-white/5 text-slate-300 hover:bg-white/10'
+                        ? 'bg-yellow-400 text-slate-950'
+                        : 'bg-white/10 text-blue-100 hover:bg-white/15'
                     }`}
                   >
                     {q}
@@ -327,7 +327,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Language */}
-            <div className="p-3 rounded-xl bg-[#07150f] border border-white/10 space-y-2">
+            <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15 space-y-2">
               <span className="block text-xs font-semibold text-slate-300">{t(lang, 'language')}</span>
               <div className="grid grid-cols-2 gap-1.5">
                 {[

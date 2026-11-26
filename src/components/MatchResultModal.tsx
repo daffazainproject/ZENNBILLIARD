@@ -44,7 +44,7 @@ export const MatchResultModal: React.FC<MatchResultModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Match Result"
-        className="w-full max-w-lg bg-[#0b2117] border border-amber-500/45 rounded-2xl p-6 shadow-2xl space-y-5"
+        className="w-full max-w-lg bg-[#102660] border-2 border-white/25 rounded-3xl p-6 shadow-2xl space-y-5"
       >
         {/* Header */}
         <div className="text-center space-y-1.5">
@@ -75,8 +75,8 @@ export const MatchResultModal: React.FC<MatchResultModalProps> = ({
                 key={slot}
                 className={`p-3.5 rounded-xl border text-center space-y-2 ${
                   isWin
-                    ? 'bg-emerald-950/80 border-amber-400/60'
-                    : 'bg-[#07150f] border-white/10'
+                    ? 'bg-blue-700/75 border-yellow-400'
+                    : 'bg-[#0c1e4d] border-white/15'
                 }`}
               >
                 <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
@@ -101,23 +101,23 @@ export const MatchResultModal: React.FC<MatchResultModalProps> = ({
 
         {/* Rewards & Stats */}
         <div className="grid grid-cols-3 gap-2.5 text-center">
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400 flex items-center justify-center gap-1">
-              <Coins className="w-3.5 h-3.5 text-amber-400" />
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200 flex items-center justify-center gap-1">
+              <Coins className="w-3.5 h-3.5 text-yellow-400" />
               <span>Coins</span>
             </div>
-            <div className="font-mono-tabular text-base font-bold text-amber-300 mt-0.5">
+            <div className="font-mono-tabular text-base font-bold text-yellow-300 mt-0.5">
               +{result.coinsEarned}
             </div>
           </div>
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400">XP / Elo</div>
-            <div className="font-mono-tabular text-base font-bold text-emerald-300 mt-0.5">
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200">XP / Elo</div>
+            <div className="font-mono-tabular text-base font-bold text-sky-300 mt-0.5">
               +{result.xpEarned} ({result.ratingDelta >= 0 ? `+${result.ratingDelta}` : result.ratingDelta})
             </div>
           </div>
-          <div className="p-3 rounded-xl bg-[#07150f] border border-white/10">
-            <div className="text-[11px] text-slate-400 flex items-center justify-center gap-1">
+          <div className="p-3 rounded-xl bg-[#0c1e4d] border border-white/15">
+            <div className="text-[11px] text-blue-200 flex items-center justify-center gap-1">
               <Clock className="w-3.5 h-3.5" />
               <span>Duration</span>
             </div>
@@ -128,7 +128,7 @@ export const MatchResultModal: React.FC<MatchResultModalProps> = ({
         </div>
 
         {result.rematchRequestedByOpponent && !result.rematchRequestedByYou && (
-          <div className="p-2.5 rounded-lg bg-emerald-900/50 border border-emerald-400/40 text-center text-xs text-emerald-200 font-medium">
+          <div className="p-2.5 rounded-xl bg-blue-700/70 border border-sky-300/50 text-center text-xs text-white font-semibold">
             Opponent requested a Rematch!
           </div>
         )}
@@ -156,7 +156,7 @@ export const MatchResultModal: React.FC<MatchResultModalProps> = ({
                 audioEngine.playClick();
                 onInviteFriend();
               }}
-              className="py-2.5 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-semibold text-sm flex items-center justify-center gap-1.5 whitespace-nowrap"
+              className="py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 border border-white/20 text-white font-semibold text-sm flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <UserPlus className="w-4 h-4" />
               <span>Invite Friend</span>

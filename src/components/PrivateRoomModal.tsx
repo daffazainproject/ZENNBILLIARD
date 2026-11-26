@@ -22,11 +22,15 @@ import {
   isFirebaseSessionActive,
   joinRoomViaFirestore,
   leaveFirestoreRoom,
+  listOpenFirestoreRooms,
   loadFirestoreMatch,
   mirrorCreatedRoomToFirestore,
+  parseRoomErrorMessage,
+  sendFirestoreRoomInvite,
   startFirestoreMatch,
   subscribeFirestoreRoom,
 } from '../services/firestoreRooms.ts';
+import { fetchFirestoreFriends } from '../services/firestoreFriends.ts';
 import { wsClient } from '../services/wsClient.ts';
 import type { OnlineMatchInit } from './GameView.tsx';
 import { PlayerAvatar } from './PlayerAvatar.tsx';
@@ -85,7 +89,9 @@ interface PrivateRoomModalProps {
   room: RoomStateView | null;
   initialJoinCode?: string;
   autoJoin?: boolean;
+  inviteTarget?: { uid: string; username: string } | null;
   error: string | null;
+  onTokenRefreshed?: (freshToken: string, updatedProfile?: UserProfile) => void;
   onRoomChange: (room: RoomStateView | null) => void;
   onMatchStarted: (match: OnlineMatchInit) => void;
   onError: (msg: string | null) => void;
@@ -99,7 +105,9 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
   room,
   initialJoinCode = '',
   autoJoin = false,
+  inviteTarget = null,
   error,
+  onTokenRefreshed,
   onRoomChange,
   onMatchStarted,
   onError,
@@ -125,6 +133,45 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
   const roomRef = useRef<RoomStateView | null>(room);
   roomRef.current = room;
 
+  const reissueAuthToken = useCallback(async (): Promise<string> => {
+    if (isFirebaseAccount && auth.currentUser) {
+      try {
+        const fresh = await auth.currentUser.getIdToken(true);
+        onTokenRefreshed?.(fresh);
+        return fresh;
+      } catch {
+        return token;
+      }
+    }
+    try {
+      const guestRes = await safeFetchJson<{ token?: string; profile?: UserProfile }>('/api/auth/guest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: currentProfile.username }),
+      });
+      if (guestRes.ok && guestRes.data?.token) {
+        const freshTok = guestRes.data.token;
+        let syncedProf = guestRes.data.profile;
+        const syncRes = await safeFetchJson<{ profile?: UserProfile }>('/api/profile/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshTok}`,
+          },
+          body: JSON.stringify(currentProfile),
+        });
+        if (syncRes.ok && syncRes.data?.profile) {
+          syncedProf = syncRes.data.profile;
+        }
+        onTokenRefreshed?.(freshTok, syncedProf);
+        return freshTok;
+      }
+    } catch {
+      // ignore refresh failure
+    }
+    return token;
+  }, [currentProfile, isFirebaseAccount, onTokenRefreshed, token]);
+
   const getActiveAuthToken = useCallback(async () => {
     if (isFirebaseAccount && auth.currentUser) {
       try {
@@ -139,10 +186,25 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
   const fetchOpenRooms = useCallback(async () => {
     setLoadingOpenRooms(true);
     try {
+      const merged = new Map<string, OpenRoomSummary>();
+
       const res = await safeFetchJson<{ rooms?: OpenRoomSummary[] }>('/api/rooms/open');
       if (res.ok && Array.isArray(res.data?.rooms)) {
-        setOpenRooms(res.data.rooms);
+        for (const r of res.data.rooms) {
+          merged.set(r.roomCode, r);
+        }
       }
+
+      if (isFirebaseSessionActive()) {
+        const fsRooms = await listOpenFirestoreRooms().catch(() => []);
+        for (const r of fsRooms) {
+          if (!merged.has(r.roomCode)) {
+            merged.set(r.roomCode, r);
+          }
+        }
+      }
+
+      setOpenRooms(Array.from(merged.values()).sort((a, b) => b.createdAt - a.createdAt));
     } finally {
       setLoadingOpenRooms(false);
     }
@@ -167,27 +229,59 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
     }
   }, [initialJoinCode]);
 
-  // Load online friends when hosting a waiting room
+  // Load accepted friends when hosting a waiting room (Server + Firestore)
   useEffect(() => {
-    if (room?.hostId === currentProfile.uid && !room.isFirestoreBridged) {
-      void getActiveAuthToken().then(async (authTok) => {
-        if (!authTok) return;
+    if (room?.hostId !== currentProfile.uid) return;
+    void getActiveAuthToken().then(async (authTok) => {
+      const merged = new Map<string, { player: RoomParticipant; status: string }>();
+
+      if (authTok) {
         const res = await safeFetchJson<{ friends?: Array<{ player: RoomParticipant; status: string }> }>(
           '/api/friends',
           { headers: { Authorization: `Bearer ${authTok}` } },
         );
         if (res.ok && res.data?.friends) {
-          setFriends(res.data.friends.filter((f) => f.status === 'accepted'));
+          for (const f of res.data.friends) {
+            if (f.status === 'accepted') {
+              merged.set(f.player.uid, f);
+            }
+          }
         }
-      });
-    }
-  }, [room?.roomId, room?.hostId, room?.isFirestoreBridged, currentProfile.uid, getActiveAuthToken]);
+      }
+
+      if (isFirebaseSessionActive()) {
+        const fsFriends = await fetchFirestoreFriends(currentProfile.uid).catch(() => []);
+        for (const f of fsFriends) {
+          if (f.status === 'accepted' && !merged.has(f.player.uid)) {
+            merged.set(f.player.uid, {
+              status: f.status,
+              player: {
+                uid: f.player.uid,
+                username: f.player.username,
+                avatar: f.player.avatar,
+                frame: f.player.frame,
+                level: f.player.level,
+                rating: f.player.rating,
+                online: true,
+              },
+            });
+          }
+        }
+      }
+
+      const list = Array.from(merged.values());
+      if (inviteTarget) {
+        list.sort((a, b) => (a.player.uid === inviteTarget.uid ? -1 : b.player.uid === inviteTarget.uid ? 1 : 0));
+      }
+      setFriends(list);
+    });
+  }, [room?.roomId, room?.hostId, currentProfile.uid, getActiveAuthToken, inviteTarget]);
 
   const joinRoomByCode = useCallback(
     async (rawInput: string) => {
       const cleaned = extractRoomCode(rawInput);
       if (!isValidRoomCode(cleaned)) {
-        onError('Please enter a valid 6-character room code.');
+        onError('Please enter a valid 6 character room code.');
         return;
       }
 
@@ -226,14 +320,14 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
           }
 
           onError(
-            'Kode room tidak ditemukan. Pastikan kode benar atau login Google untuk mabar lintas perangkat.',
+            'Kode room tidak ditemukan. Pastikan kode sudah benar atau masuk dengan Google untuk mabar lintas perangkat.',
           );
           return;
         }
 
         onError(res.data?.error || 'Could not join room.');
-      } catch {
-        onError('Connection error while joining room.');
+      } catch (err) {
+        onError(parseRoomErrorMessage(err, { hasFirebaseUser: isFirebaseSessionActive() }));
       } finally {
         setBusyAction(null);
       }
@@ -398,7 +492,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
     setBusyAction('create');
     try {
       const authTok = await getActiveAuthToken();
-      const res = await safeFetchJson<{ room?: RoomStateView; error?: string }>('/api/rooms/create', {
+      let res = await safeFetchJson<{ room?: RoomStateView; error?: string }>('/api/rooms/create', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -407,20 +501,52 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
         body: JSON.stringify({ entryFee: resolvedFee, gameVariant, matchFormat }),
       });
 
+      // Recover automatically if server restarted and an existing guest/Firebase token returned 401
+      if (res.isBackendAvailable && res.status === 401) {
+        const freshTok = await reissueAuthToken();
+        if (freshTok) {
+          res = await safeFetchJson<{ room?: RoomStateView; error?: string }>('/api/rooms/create', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshTok}`,
+            },
+            body: JSON.stringify({ entryFee: resolvedFee, gameVariant, matchFormat }),
+          });
+        }
+      }
+
       if (!res.ok || !res.data?.room) {
         if (isFirebaseSessionActive()) {
-          const direct = await createFirestoreRoomDirectly({
-            hostProfile: currentProfile,
-            entryFee: resolvedFee,
-            gameVariant,
-            matchFormat,
-          });
-          onRoomChange(direct);
-          return;
+          try {
+            const direct = await createFirestoreRoomDirectly({
+              hostProfile: currentProfile,
+              entryFee: resolvedFee,
+              gameVariant,
+              matchFormat,
+            });
+            onRoomChange(direct);
+            return;
+          } catch (fsErr) {
+            onError(
+              parseRoomErrorMessage(fsErr, {
+                isBackendAvailable: res.isBackendAvailable,
+                status: res.status,
+                dataError: res.data?.error,
+                hasFirebaseUser: true,
+              }),
+            );
+            return;
+          }
         }
+
         onError(
-          res.data?.error ||
-            'Room online lintas perangkat di Netlify membutuhkan login Google (Firebase). Atau mainkan 2v2 Squad / VS Pro AI secara offline!',
+          parseRoomErrorMessage(new Error(res.data?.error || ''), {
+            isBackendAvailable: res.isBackendAvailable,
+            status: res.status,
+            dataError: res.data?.error,
+            hasFirebaseUser: false,
+          }),
         );
         return;
       }
@@ -434,9 +560,11 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
           entryFee: res.data.room.entryFee,
           gameVariant: res.data.room.gameVariant || gameVariant,
           matchFormat: res.data.room.matchFormat || matchFormat,
-        }).catch(() => {});
+        }).catch((mirrorErr) => {
+          console.warn('Firestore room mirror warning:', mirrorErr);
+        });
       }
-    } catch {
+    } catch (err) {
       if (isFirebaseSessionActive()) {
         try {
           const direct = await createFirestoreRoomDirectly({
@@ -447,11 +575,12 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
           });
           onRoomChange(direct);
           return;
-        } catch {
-          // fall through
+        } catch (fsErr) {
+          onError(parseRoomErrorMessage(fsErr, { hasFirebaseUser: true }));
+          return;
         }
       }
-      onError('Connection error while creating room.');
+      onError(parseRoomErrorMessage(err, { hasFirebaseUser: false }));
     } finally {
       setBusyAction(null);
     }
@@ -540,8 +669,8 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
         return;
       }
       onMatchStarted(res.data.match);
-    } catch {
-      onError('Connection error while starting match.');
+    } catch (err) {
+      onError(parseRoomErrorMessage(err, { hasFirebaseUser: isFirebaseSessionActive() }));
     } finally {
       startingMatchLockRef.current = false;
       setBusyAction(null);
@@ -564,7 +693,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
     if (!room) return;
     audioEngine.playClick();
     const url = `${window.location.origin}/?room=${room.roomCode}`;
-    const variantLabel = room.gameVariant === '9ball' ? '9-Ball' : '8-Ball';
+    const variantLabel = room.gameVariant === '9ball' ? '9 Ball' : '8 Ball';
     const text = `Join my ZENN BILLIARD (${variantLabel}) match! Room Code: ${room.roomCode}`;
     if (navigator.share) {
       try {
@@ -586,7 +715,20 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
   const handleInviteFriend = (friendUid: string) => {
     if (!room) return;
     audioEngine.playClick();
-    wsClient.send({ type: 'room:invite', roomId: room.roomId, friendId: friendUid });
+    if (!room.isFirestoreBridged) {
+      wsClient.send({ type: 'room:invite', roomId: room.roomId, friendId: friendUid });
+    }
+    if (isFirebaseSessionActive()) {
+      void sendFirestoreRoomInvite({
+        roomId: room.roomId,
+        roomCode: room.roomCode,
+        hostProfile: currentProfile,
+        toUid: friendUid,
+        entryFee: room.entryFee,
+        gameVariant: room.gameVariant,
+        matchFormat: room.matchFormat,
+      }).catch(() => {});
+    }
     setInvitedUids((prev) => new Set(prev).add(friendUid));
   };
 
@@ -708,7 +850,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                       <span className="w-4 h-4 rounded-full bg-zinc-950 text-white text-[10px] flex items-center justify-center border border-white/40">
                         8
                       </span>
-                      <span>8-Ball Match</span>
+                      <span>8 Ball Match</span>
                     </button>
                     <button
                       type="button"
@@ -723,7 +865,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                       <span className="w-4 h-4 rounded-full bg-yellow-400 text-slate-950 text-[10px] flex items-center justify-center font-extrabold">
                         9
                       </span>
-                      <span>9-Ball Match</span>
+                      <span>9 Ball Match</span>
                     </button>
                   </div>
                 </div>
@@ -772,7 +914,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                           setEntryFee(sanitizeEntryFee(Number(raw), maxAllowed));
                         }
                       }}
-                      placeholder={`Custom stake (0 – ${maxAllowed.toLocaleString()})`}
+                      placeholder={`Custom stake (0 to ${maxAllowed.toLocaleString()})`}
                       className="flex-1 px-3 py-2 rounded-xl neu-inset text-xs font-mono-tabular text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
                     />
                     <button
@@ -812,7 +954,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                 <form onSubmit={handleJoinSubmit} className="space-y-3">
                   <div>
                     <label htmlFor="room-code-input" className="block text-xs font-semibold text-slate-300 mb-2">
-                      Enter 6-Character Room Code or Invite Link
+                      Enter 6 Character Room Code or Invite Link
                     </label>
                     <input
                       id="room-code-input"
@@ -843,7 +985,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                 {/* Live Open Tables Lobby */}
                 <div className="pt-2 border-t border-white/10 space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-emerald-300">Open Online Tables</span>
+                    <span className="text-xs font-bold text-sky-300">Open Online Tables</span>
                     <button
                       type="button"
                       onClick={() => void fetchOpenRooms()}
@@ -856,7 +998,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
 
                   {openRooms.length === 0 ? (
                     <div className="p-3 rounded-xl neu-inset text-center text-[11px] text-slate-400">
-                      No open tables right now. Create a room or paste a 6-character code above.
+                      No open tables right now. Create a room or paste a 6 character code above.
                     </div>
                   ) : (
                     <div className="space-y-2 max-h-44 overflow-y-auto pr-0.5">
@@ -864,7 +1006,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                         <div
                           key={r.roomId}
                           data-testid={`open-room-${r.roomCode}`}
-                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#07150f] border border-white/10"
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#0c1e4d] border border-white/15"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <PlayerAvatar
@@ -879,7 +1021,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                                 {r.host?.username || 'Club Host'}
                               </div>
                               <div className="text-[10px] font-mono-tabular text-slate-400">
-                                {r.gameVariant === '9ball' ? '9-Ball' : '8-Ball'} · {r.matchFormat.toUpperCase()} ·{' '}
+                                {r.gameVariant === '9ball' ? '9 Ball' : '8 Ball'} · {r.matchFormat.toUpperCase()} ·{' '}
                                 {r.entryFee === 0 ? 'FREE' : `${r.entryFee.toLocaleString()} Coins`} ·{' '}
                                 {r.seatsCount}/{r.maxSeats}
                               </div>
@@ -907,7 +1049,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
             <div className="neu-inset rounded-2xl p-4 text-center space-y-2.5">
               <div className="text-xs text-slate-300 font-medium">
                 {room.matchFormat === '2v2' ? '2v2 Squad' : '1v1'} ·{' '}
-                {room.gameVariant === '9ball' ? '9-Ball' : '8-Ball'} ·{' '}
+                {room.gameVariant === '9ball' ? '9 Ball' : '8 Ball'} ·{' '}
                 {room.entryFee > 0 ? `Stake ${room.entryFee.toLocaleString()} Coins` : 'Friendly FREE Match'}
               </div>
               <div
@@ -945,13 +1087,13 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                     teamLabel: 'TEAM ALPHA',
                     tone: 'text-amber-300',
                     members: [room.seats?.[0] ?? room.host, room.seats?.[2] ?? null],
-                    aiFallback: 'Partner: AI Auto-Fill',
+                    aiFallback: 'Partner: AI Auto Fill',
                   },
                   {
                     teamLabel: 'TEAM BRAVO',
                     tone: 'text-emerald-300',
                     members: [room.seats?.[1] ?? room.guest, room.seats?.[3] ?? null],
-                    aiFallback: 'Slot 4: AI Auto-Fill',
+                    aiFallback: 'Slot 4: AI Auto Fill',
                   },
                 ].map((team) => (
                   <div key={team.teamLabel} className="neu-surface rounded-2xl p-3 space-y-2.5">
@@ -1032,34 +1174,50 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
               </div>
             )}
 
-            {/* Invite Online Friends List */}
-            {isHost && !room.guest && friends.length > 0 && !room.isFirestoreBridged && (
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-slate-300">Invite Online Friends</div>
-                <div className="space-y-1.5 max-h-32 overflow-y-auto">
-                  {friends.map((f) => (
-                    <div
-                      key={f.player.uid}
-                      className="flex items-center justify-between p-2 rounded-lg bg-[#07150f] border border-white/10"
-                    >
-                      <div className="flex items-center gap-2">
-                        <PlayerAvatar avatarId={f.player.avatar} username={f.player.username} size="sm" online={f.player.online} />
-                        <span className="text-xs font-medium">{f.player.username}</span>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!f.player.online || invitedUids.has(f.player.uid)}
-                        onClick={() => handleInviteFriend(f.player.uid)}
-                        className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-[11px] font-semibold flex items-center gap-1"
-                      >
-                        <UserPlus className="w-3 h-3" />
-                        <span>{invitedUids.has(f.player.uid) ? 'Sent' : 'Invite'}</span>
-                      </button>
-                    </div>
-                  ))}
+            {/* Invite Friends List (Server + Firestore Cross-Device) */}
+            {isHost &&
+              (!room.guest || (room.matchFormat === '2v2' && (room.participants?.length || 1) < 4)) &&
+              friends.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-300">
+                    Invite Friends{inviteTarget ? ` · Ready to invite ${inviteTarget.username}` : ''}
+                  </div>
+                  <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                    {friends.map((f) => {
+                      const highlighted = inviteTarget?.uid === f.player.uid;
+                      return (
+                        <div
+                          key={f.player.uid}
+                          className={`flex items-center justify-between p-2 rounded-lg border ${
+                            highlighted
+                              ? 'bg-blue-700/75 border-yellow-400'
+                              : 'bg-[#0c1e4d] border-white/15'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <PlayerAvatar
+                              avatarId={f.player.avatar}
+                              username={f.player.username}
+                              size="sm"
+                              online={f.player.online}
+                            />
+                            <span className="text-xs font-medium">{f.player.username}</span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={invitedUids.has(f.player.uid)}
+                            onClick={() => handleInviteFriend(f.player.uid)}
+                            className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-[11px] font-semibold flex items-center gap-1"
+                          >
+                            <UserPlus className="w-3 h-3" />
+                            <span>{invitedUids.has(f.player.uid) ? 'Sent' : 'Invite'}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {/* Action Footer */}
             <div className="flex items-center gap-3 pt-2">
@@ -1092,7 +1250,7 @@ export const PrivateRoomModal: React.FC<PrivateRoomModalProps> = ({
                   )}
                 </button>
               ) : (
-                <div className="flex-1 py-2.5 rounded-2xl neu-inset text-center text-xs text-emerald-300 font-medium">
+                <div className="flex-1 py-2.5 rounded-2xl neu-inset text-center text-xs text-sky-300 font-medium">
                   Waiting for Host to start...
                 </div>
               )}

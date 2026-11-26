@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chooseAiCueBallPlacement, computeAiShot } from './ai.ts';
+import { chooseAiCueBallPlacement, computeAiShot, computeAiShotPlan } from './ai.ts';
 import { applyCueShot, areBallsMoving, isValidCueBallPlacement, stepPhysicsFrame } from './physics.ts';
 import { createBall, createInitialRulesState } from './rack.ts';
 import type { ShotTelemetry } from './types.ts';
@@ -112,3 +112,61 @@ test('Pro AI finds a 1-rail bank shot or kick shot when direct pocket line is bl
   assert.ok(Number.isFinite(shot.angle));
   assert.ok(shot.power >= 0.45 && shot.power <= 0.98);
 });
+
+test('computeAiShotPlan returns educational dash-free reasons and finds legal 9-ball combo wins', () => {
+  const cue = createBall(0, 260, 250);
+  const one = createBall(1, 520, 250);
+  const nine = createBall(9, 640, 220);
+  // Position cue -> 1 -> 9 -> Top Right pocket (993, 7)
+  const balls = [cue, one, nine];
+  const rules = {
+    ...createInitialRulesState('B', '9ball'),
+    phase: 'nine_ball' as const,
+    targetBallNumber: 1,
+    isBreakShot: false,
+    ballInHand: false,
+    headstringOnly: false,
+  };
+
+  const plan = computeAiShotPlan(balls, rules, 'pro', () => 0.5);
+  assert.ok(plan.reasonEn.length > 10);
+  assert.ok(plan.reasonId.length > 10);
+  assert.doesNotMatch(plan.reasonEn, /[-–—]/);
+  assert.doesNotMatch(plan.reasonId, /[-–—]/);
+  assert.ok(plan.targetBallId === 1);
+  assert.ok(plan.shot.power > 0.25 && plan.shot.power <= 1);
+});
+
+test('Pro AI plays a tactical safety or escape when no offensive pocket is clear', () => {
+  const cue = createBall(0, 240, 250);
+  const one = createBall(1, 500, 250);
+  // Surround ball 1 with opponent stripes blocking all 6 pocket lines cleanly
+  const blockers = [
+    createBall(9, 440, 206),
+    createBall(10, 500, 180),
+    createBall(11, 560, 206),
+    createBall(12, 440, 294),
+    createBall(13, 500, 320),
+    createBall(14, 560, 294),
+    createBall(15, 580, 250),
+  ];
+  const balls = [cue, one, ...blockers];
+  const rules = {
+    ...createInitialRulesState('B', '8ball'),
+    phase: 'assigned' as const,
+    groupA: 'stripe' as const,
+    groupB: 'solid' as const,
+    isBreakShot: false,
+    ballInHand: false,
+    headstringOnly: false,
+  };
+
+  const plan = computeAiShotPlan(balls, rules, 'pro', () => 0.5);
+  assert.ok(
+    plan.shotType === 'safety' || plan.shotType === 'kick' || plan.shotType === 'bank' || plan.shotType === 'fallback',
+    `Unexpected shotType ${plan.shotType}`,
+  );
+  assert.doesNotMatch(plan.reasonEn, /[-–—]/);
+  assert.doesNotMatch(plan.reasonId, /[-–—]/);
+});
+

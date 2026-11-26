@@ -74,7 +74,7 @@ export const DailyRewardModal: React.FC<DailyRewardModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Daily Login Rewards"
-        className="w-full max-w-lg bg-[#0b2117] border border-amber-500/35 rounded-2xl p-6 shadow-2xl space-y-5"
+        className="w-full max-w-lg bg-[#102660] border-2 border-white/25 rounded-3xl p-6 shadow-2xl space-y-5"
       >
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <div className="flex items-center gap-2">
@@ -91,7 +91,7 @@ export const DailyRewardModal: React.FC<DailyRewardModalProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500/15 via-emerald-500/10 to-amber-500/15 border border-amber-400/35">
+        <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500/20 via-blue-500/20 to-amber-500/20 border border-yellow-400/50">
           <div className="flex items-center gap-2 text-xs font-bold text-amber-200">
             <Sparkles className="w-4 h-4 text-amber-400" />
             <span>VIP Daily Login Bonus</span>
@@ -112,25 +112,25 @@ export const DailyRewardModal: React.FC<DailyRewardModalProps> = ({
                 key={day}
                 className={`p-2.5 rounded-xl border text-center space-y-1.5 ${
                   isNext
-                    ? 'bg-emerald-900/75 border-amber-400 shadow-[0_0_16px_rgba(251,191,36,0.2)]'
+                    ? 'bg-blue-700/80 border-yellow-400 shadow-[0_0_16px_rgba(250,204,21,0.3)]'
                     : claimed
-                      ? 'bg-[#07150f] border-emerald-500/40 opacity-75'
-                      : 'bg-[#07150f] border-white/10'
+                      ? 'bg-[#0c1e4d] border-sky-400/50 opacity-80'
+                      : 'bg-[#0c1e4d] border-white/15'
                 }`}
               >
-                <div className="text-[10px] font-bold text-slate-400">Day {day}</div>
-                <Coins className="w-4 h-4 text-amber-400 mx-auto" />
-                <div className="font-mono-tabular text-xs font-extrabold text-amber-200">
+                <div className="text-[10px] font-bold text-blue-200">Day {day}</div>
+                <Coins className="w-4 h-4 text-yellow-400 mx-auto" />
+                <div className="font-mono-tabular text-xs font-extrabold text-yellow-200">
                   {coins >= 1000 ? `${coins / 1000}K` : coins}
                 </div>
-                {claimed && <Check className="w-3.5 h-3.5 text-emerald-400 mx-auto" />}
+                {claimed && <Check className="w-3.5 h-3.5 text-sky-300 mx-auto" />}
               </div>
             );
           })}
         </div>
 
         {message && (
-          <div className="p-2.5 rounded-lg bg-emerald-950/70 border border-emerald-500/40 text-xs text-emerald-200 text-center font-medium">
+          <div className="p-2.5 rounded-xl bg-blue-900/75 border border-sky-400/45 text-xs text-sky-100 text-center font-semibold">
             {message}
           </div>
         )}

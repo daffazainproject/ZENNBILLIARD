@@ -15,8 +15,16 @@ import { SettingsModal } from './components/SettingsModal.tsx';
 import { ShopModal } from './components/ShopModal.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { DEFAULT_FREE_OWNED_ITEMS, SHOP_CATALOG } from './game/constants.ts';
+import { computeQuickMatchClientSettlement } from './game/quickMatchAi.ts';
 import { extractRoomCode } from './game/roomCode.ts';
-import type { AiDifficulty, GameVariant, ShopItemDef, UserProfile, UserSettings } from './game/types.ts';
+import type {
+  AiDifficulty,
+  GameVariant,
+  OnlineParticipantMeta,
+  ShopItemDef,
+  UserProfile,
+  UserSettings,
+} from './game/types.ts';
 import {
   clearStoredGuestSession,
   loadLocalSettings,
@@ -39,6 +47,10 @@ import {
   updateFirestoreSettings,
   updateFirestoreShopPurchase,
 } from './services/firebase.ts';
+import {
+  respondFirestoreRoomInvite,
+  subscribeFirestoreRoomInvites,
+} from './services/firestoreRooms.ts';
 import { wsClient } from './services/wsClient.ts';
 
 type AppScreen = 'splash' | 'auth' | 'menu' | 'playing';
@@ -117,15 +129,15 @@ export function AppContent() {
   });
   const [wsStatus, setWsStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
 
-  // Multiplayer Room / Queue / Active Match State
+  // Multiplayer Room / Active Match State
   const [room, setRoom] = useState<RoomStateView | null>(null);
   const [roomError, setRoomError] = useState<string | null>(null);
-  const [queueSearching, setQueueSearching] = useState(false);
-  const [queueError, setQueueError] = useState<string | null>(null);
+  const [inviteFriendTarget, setInviteFriendTarget] = useState<{ uid: string; username: string } | null>(null);
   const [pendingRoomCode, setPendingRoomCode] = useState<string>(inviteRoomParam);
   const [autoJoinRoom, setAutoJoinRoom] = useState<boolean>(Boolean(inviteRoomParam));
   const [activeOnlineMatch, setActiveOnlineMatch] = useState<OnlineMatchInit | null>(null);
   const [pendingInvite, setPendingInvite] = useState<{
+    inviteId?: string;
     roomCode: string;
     entryFee: number;
     from: { uid: string; username: string; avatar: string };
@@ -147,10 +159,27 @@ export function AppContent() {
     audioEngine.setMusicEnabled(settings.musicEnabled);
   }, [settings.sfxEnabled, settings.musicEnabled]);
 
-  // Track WebSocket status
+  // Track WebSocket status & subscribe to Firestore cross-device room invites
   useEffect(() => {
     return wsClient.onStatusChange(setWsStatus);
   }, []);
+
+  useEffect(() => {
+    if (!isFirebaseAccount || !profile?.uid) return undefined;
+    return subscribeFirestoreRoomInvites(profile.uid, (inv) => {
+      audioEngine.playNotification();
+      setPendingInvite({
+        inviteId: inv.inviteId,
+        roomCode: inv.roomCode,
+        entryFee: inv.entryFee,
+        from: {
+          uid: inv.hostId,
+          username: inv.hostName,
+          avatar: inv.hostAvatar,
+        },
+      });
+    });
+  }, [isFirebaseAccount, profile?.uid]);
 
   // Subscribe to global WebSocket events (rooms, matchmaking, match start, invites)
   useEffect(() => {
@@ -232,7 +261,6 @@ export function AppContent() {
           const errText = String(msg.error || 'Real-time server error.');
           if (!errText.toLowerCase().includes('credential')) {
             setRoomError(errText);
-            setQueueError(errText);
           }
           break;
         }
@@ -251,20 +279,6 @@ export function AppContent() {
           setRoomError(String(msg.error || 'Room action failed.'));
           break;
         }
-        case 'queue:searching': {
-          setQueueError(null);
-          setQueueSearching(true);
-          break;
-        }
-        case 'queue:cancelled': {
-          setQueueSearching(false);
-          break;
-        }
-        case 'queue:error': {
-          setQueueSearching(false);
-          setQueueError(String(msg.error || 'Matchmaking failed.'));
-          break;
-        }
         case 'room:invitation': {
           audioEngine.playNotification();
           setPendingInvite({
@@ -276,8 +290,6 @@ export function AppContent() {
         }
         case 'queue:matched':
         case 'match:started': {
-          setQueueSearching(false);
-          setQueueError(null);
           setRoom(null);
           setAutoJoinRoom(false);
           setModal(null);
@@ -293,27 +305,49 @@ export function AppContent() {
   const finishAuthentication = useCallback(
     async (authToken: string, initialProfile: UserProfile, firebaseBacked: boolean) => {
       audioEngine.unlock();
-      setToken(authToken);
       setIsFirebaseAccount(firebaseBacked);
 
-      // Sync profile with authoritative server coordinator (skips cleanly on static Netlify)
+      // Sync profile with authoritative server coordinator & auto-reissue expired guest tokens
+      let activeToken = authToken;
       let syncedProfile = initialProfile;
-      if (authToken) {
+      if (activeToken) {
         const res = await safeFetchJson<{ profile?: UserProfile }>('/api/profile/sync', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${activeToken}`,
           },
           body: JSON.stringify(initialProfile),
         });
         if (res.ok && res.data?.profile) {
           syncedProfile = res.data.profile;
+        } else if (!firebaseBacked && res.isBackendAvailable && res.status === 401) {
+          const guestRes = await safeFetchJson<{ token?: string; profile?: UserProfile }>('/api/auth/guest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: initialProfile.username }),
+          });
+          if (guestRes.ok && guestRes.data?.token && guestRes.data.profile) {
+            activeToken = guestRes.data.token;
+            syncedProfile = guestRes.data.profile;
+            const resync = await safeFetchJson<{ profile?: UserProfile }>('/api/profile/sync', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify(initialProfile),
+            });
+            if (resync.ok && resync.data?.profile) {
+              syncedProfile = resync.data.profile;
+            }
+          }
         }
       }
 
-      if (!firebaseBacked && authToken) {
-        saveStoredGuestSession(authToken, syncedProfile);
+      setToken(activeToken);
+      if (!firebaseBacked && activeToken) {
+        saveStoredGuestSession(activeToken, syncedProfile);
       }
 
       const localSet = loadLocalSettings(DEFAULT_SETTINGS);
@@ -327,9 +361,9 @@ export function AppContent() {
       }
 
       setProfile(syncedProfile);
-      if (authToken) {
+      if (activeToken) {
         wsClient.connect(
-          authToken,
+          activeToken,
           firebaseBacked
             ? async () => (auth.currentUser ? auth.currentUser.getIdToken() : null)
             : undefined,
@@ -453,6 +487,81 @@ export function AppContent() {
     [isFirebaseAccount, token],
   );
 
+  const handleSettleQuickMatch = useCallback(
+    async (payload: {
+      won: boolean;
+      entryFee: number;
+      opponent: OnlineParticipantMeta;
+      shots: number;
+      durationSec: number;
+    }): Promise<{ xpEarned: number; coinsEarned: number; ratingDelta: number }> => {
+      const curProf = profileRef.current;
+      if (!curProf) return { xpEarned: 0, coinsEarned: 0, ratingDelta: 0 };
+
+      if (token) {
+        const res = await safeFetchJson<{
+          profile?: UserProfile;
+          xpEarned?: number;
+          coinsEarned?: number;
+          ratingDelta?: number;
+        }>('/api/matches/quick-ai/settle', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            won: payload.won,
+            entryFee: payload.entryFee,
+            shots: payload.shots,
+            duration: payload.durationSec,
+            opponentRating: payload.opponent.rating,
+            opponentName: payload.opponent.username,
+            opponentAvatar: payload.opponent.avatar,
+          }),
+        });
+        if (res.ok && res.data?.profile) {
+          const updated = res.data.profile;
+          setProfile(updated);
+          if (!isFirebaseAccount) {
+            saveStoredGuestSession(token, updated);
+          } else {
+            void updateFirestoreMatchStats(updated.uid, updated).catch(() => {});
+          }
+          return {
+            xpEarned: Number(res.data.xpEarned || 0),
+            coinsEarned: Number(res.data.coinsEarned || 0),
+            ratingDelta: Number(res.data.ratingDelta || 0),
+          };
+        }
+      }
+
+      const settled = computeQuickMatchClientSettlement(
+        curProf,
+        payload.opponent.rating,
+        payload.won,
+        payload.entryFee,
+        payload.shots,
+      );
+      setProfile(settled.nextProfile);
+      if (!isFirebaseAccount && token) {
+        saveStoredGuestSession(token, settled.nextProfile);
+      }
+      if (!isFirebaseAccount && settled.nextProfile.uid.startsWith('local_guest_')) {
+        saveStoredLocalGuestProfile(settled.nextProfile);
+      }
+      if (isFirebaseAccount) {
+        void updateFirestoreMatchStats(settled.nextProfile.uid, settled.nextProfile).catch(() => {});
+      }
+      return {
+        xpEarned: settled.xpEarned,
+        coinsEarned: settled.coinsEarned,
+        ratingDelta: settled.ratingDelta,
+      };
+    },
+    [isFirebaseAccount, token],
+  );
+
   const handleLogout = async () => {
     wsClient.disconnect();
     clearStoredGuestSession();
@@ -463,6 +572,7 @@ export function AppContent() {
     setProfile(null);
     setActiveOnlineMatch(null);
     setRoom(null);
+    setInviteFriendTarget(null);
     setModal(null);
     setScreen('auth');
   };
@@ -483,6 +593,7 @@ export function AppContent() {
         onlineMatch={activeOnlineMatch}
         practiceConfig={practiceConfig}
         onQuickEquip={handleQuickEquip}
+        onSettleQuickMatch={handleSettleQuickMatch}
         onUpdateSettings={handleUpdateSettings}
         onProfileUpdate={(next) => {
           setProfile(next);
@@ -501,6 +612,7 @@ export function AppContent() {
           setActiveOnlineMatch(null);
           setScreen('menu');
           setAutoJoinRoom(false);
+          setInviteFriendTarget(null);
           setModal('private_room');
         }}
       />
@@ -515,16 +627,25 @@ export function AppContent() {
         wsStatus={wsStatus}
         pendingInvite={pendingInvite}
         onAcceptInvite={(code) => {
+          if (pendingInvite?.inviteId) {
+            void respondFirestoreRoomInvite(pendingInvite.inviteId, 'accepted').catch(() => {});
+          }
           setPendingInvite(null);
           setRoomError(null);
           setPendingRoomCode(extractRoomCode(code));
           setAutoJoinRoom(true);
           setModal('private_room');
         }}
-        onDismissInvite={() => setPendingInvite(null)}
+        onDismissInvite={() => {
+          if (pendingInvite?.inviteId) {
+            void respondFirestoreRoomInvite(pendingInvite.inviteId, 'dismissed').catch(() => {});
+          }
+          setPendingInvite(null);
+        }}
         onOpenPrivateRoom={() => {
           setRoomError(null);
           setAutoJoinRoom(false);
+          setInviteFriendTarget(null);
           setModal('private_room');
         }}
         onOpenSquad2v2={() => {
@@ -532,8 +653,6 @@ export function AppContent() {
           setModal('practice_setup');
         }}
         onOpenQuickMatch={() => {
-          setQueueError(null);
-          setQueueSearching(false);
           setModal('quick_match');
         }}
         onOpenPracticeArena={() => {
@@ -559,12 +678,26 @@ export function AppContent() {
           room={room}
           initialJoinCode={pendingRoomCode}
           autoJoin={autoJoinRoom}
+          inviteTarget={inviteFriendTarget}
           error={roomError}
+          onTokenRefreshed={(freshTok, updatedProf) => {
+            setToken(freshTok);
+            if (updatedProf) {
+              setProfile(updatedProf);
+              if (!isFirebaseAccount) {
+                saveStoredGuestSession(freshTok, updatedProf);
+              }
+            }
+            if (freshTok) {
+              wsClient.connect(freshTok);
+            }
+          }}
           onRoomChange={setRoom}
           onMatchStarted={(match) => {
             setRoom(null);
             setAutoJoinRoom(false);
             setPendingRoomCode('');
+            setInviteFriendTarget(null);
             setModal(null);
             setActiveOnlineMatch(match);
             setScreen('playing');
@@ -574,6 +707,7 @@ export function AppContent() {
             setRoom(null);
             setPendingRoomCode('');
             setAutoJoinRoom(false);
+            setInviteFriendTarget(null);
             setModal(null);
           }}
         />
@@ -581,22 +715,27 @@ export function AppContent() {
 
       {modal === 'quick_match' && (
         <QuickMatchModal
-          mode="online_ranked"
-          searching={queueSearching}
-          error={queueError}
           playerCoins={profile.coins}
-          wsStatus={wsStatus}
-          onClearError={() => setQueueError(null)}
+          onStartQuickMatch={(cfg) => {
+            setPracticeConfig({
+              variant: cfg.variant,
+              subMode: 'vs_ai',
+              aiDifficulty: 'pro',
+              isQuickMatch: true,
+              entryFee: cfg.entryFee,
+              opponent: cfg.opponent,
+            });
+            setActiveOnlineMatch(null);
+            setModal(null);
+            setScreen('playing');
+          }}
           onOpenPrivateRoom={() => {
-            setQueueSearching(false);
-            setQueueError(null);
             setRoomError(null);
             setAutoJoinRoom(false);
+            setInviteFriendTarget(null);
             setModal('private_room');
           }}
           onClose={() => {
-            setQueueSearching(false);
-            setQueueError(null);
             setModal(null);
           }}
         />
@@ -624,10 +763,13 @@ export function AppContent() {
 
       {modal === 'friends' && (
         <FriendsModal
+          currentUid={profile.uid}
           token={token}
-          onInviteToPrivateRoom={() => {
+          isFirebaseAccount={isFirebaseAccount}
+          onInviteToPrivateRoom={(target) => {
             setRoomError(null);
             setAutoJoinRoom(false);
+            setInviteFriendTarget(target || null);
             setModal('private_room');
           }}
           onClose={() => setModal(null)}

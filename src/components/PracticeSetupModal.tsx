@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Bot, Cpu, Play, Sparkles, User, Users, X } from 'lucide-react';
 import { getCueStats, SHOP_CATALOG } from '../game/constants.ts';
-import type { AiDifficulty, GameVariant, UserProfile, UserSettings } from '../game/types.ts';
+import type { AiDifficulty, GameVariant, OnlineParticipantMeta, UserProfile, UserSettings } from '../game/types.ts';
 import { audioEngine } from '../services/audio.ts';
 import { t } from '../services/i18n.ts';
 
@@ -11,6 +11,9 @@ export interface PracticeLaunchConfig {
   variant: GameVariant;
   subMode: PracticeSubMode;
   aiDifficulty: AiDifficulty;
+  isQuickMatch?: boolean;
+  entryFee?: number;
+  opponent?: OnlineParticipantMeta;
 }
 
 interface PracticeSetupModalProps {
@@ -66,7 +69,7 @@ export const PracticeSetupModal: React.FC<PracticeSetupModalProps> = ({
             <p className="text-xs text-slate-300 mt-0.5">
               {lang === 'id'
                 ? 'Pilih mode bermain, aturan Bola 8 / Bola 9, meja, dan stik favorit Anda.'
-                : 'Choose opponent mode, 8-Ball or 9-Ball rules, table cloth, and cue stick.'}
+                : 'Choose opponent mode, 8 Ball or 9 Ball rules, table cloth, and cue stick.'}
             </p>
           </div>
           <button
@@ -113,7 +116,7 @@ export const PracticeSetupModal: React.FC<PracticeSetupModalProps> = ({
                 >
                   <div className="flex items-center justify-between gap-1">
                     <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-300' : 'text-slate-400'}`} />
-                    <span className="text-[10px] font-mono-tabular text-emerald-300/90 truncate">
+                    <span className="text-[10px] font-mono-tabular text-sky-300 truncate">
                       {opt.desc}
                     </span>
                   </div>
@@ -132,7 +135,7 @@ export const PracticeSetupModal: React.FC<PracticeSetupModalProps> = ({
                 <Cpu className="w-3.5 h-3.5 text-amber-400" />
                 <span>{lang === 'id' ? 'Level Kecerdasan AI' : 'Pro AI Difficulty'}</span>
               </span>
-              <span className="text-[11px] text-emerald-300 font-mono-tabular">
+              <span className="text-[11px] text-sky-300 font-mono-tabular">
                 {aiDifficulty === 'pro'
                   ? 'Elo 2150 · Precision Angles & Spin'
                   : aiDifficulty === 'semipro'
@@ -349,7 +352,7 @@ export const PracticeSetupModal: React.FC<PracticeSetupModalProps> = ({
           >
             <Play className="w-4 h-4 fill-current" />
             <span>
-              {lang === 'id' ? 'Mulai Pertandingan' : 'Start Match'} ({variant === '9ball' ? '9-Ball' : '8-Ball'})
+              {lang === 'id' ? 'Mulai Pertandingan' : 'Start Match'} ({variant === '9ball' ? '9 Ball' : '8 Ball'})
             </span>
           </button>
         </div>

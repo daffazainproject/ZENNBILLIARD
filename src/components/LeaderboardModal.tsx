@@ -50,7 +50,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Leaderboard"
-        className="w-full max-w-2xl bg-[#0b2117] border border-amber-500/35 rounded-2xl p-6 shadow-2xl space-y-5 max-h-[88vh] flex flex-col"
+        className="w-full max-w-2xl bg-[#102660] border-2 border-white/25 rounded-3xl p-6 shadow-2xl space-y-5 max-h-[88vh] flex flex-col"
       >
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <div className="flex items-center gap-2.5">
@@ -67,7 +67,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#07150f]">
+        <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#0c1e4d] border border-white/15">
           {(['global', 'weekly', 'monthly', 'friends'] as const).map((s) => (
             <button
               key={s}
@@ -77,7 +77,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                 setScope(s);
               }}
               className={`py-2 rounded-lg text-xs font-bold capitalize transition-colors ${
-                scope === s ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                scope === s ? 'bg-blue-600 text-white shadow' : 'text-blue-200 hover:text-white'
               }`}
             >
               {s}
@@ -99,8 +99,8 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                   key={entry.uid}
                   className={`flex items-center justify-between p-3 rounded-xl border ${
                     isMe
-                      ? 'bg-emerald-950/80 border-amber-400/60'
-                      : 'bg-[#07150f] border-white/10'
+                      ? 'bg-blue-700/75 border-yellow-400'
+                      : 'bg-[#0c1e4d] border-white/15'
                   }`}
                 >
                   <div className="flex items-center gap-3">

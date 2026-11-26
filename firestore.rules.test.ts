@@ -16,6 +16,7 @@ test('firestore.rules covers every collection in firebase-blueprint.json', () =>
     'match /private/{docId}',
     'match /friends/{friendshipId}',
     'match /rooms/{roomId}',
+    'match /room_invites/{inviteId}',
     'match /matches/{matchId}',
     'match /match_history/{historyId}',
     'match /transactions/{transactionId}',
@@ -23,22 +24,26 @@ test('firestore.rules covers every collection in firebase-blueprint.json', () =>
   for (const m of expectedMatchers) {
     assert.ok(rules.includes(m), `Missing matcher ${m}`);
   }
-  assert.ok(Object.keys(blueprint.firestore).length >= 7);
+  assert.ok(Object.keys(blueprint.firestore).length >= 8);
 });
 
-test('firestore.rules enforces validation helpers, affectedKeys, and no blanket reads', () => {
+test('firestore.rules enforces validation helpers, affectedKeys, null-safe room checks, and no blanket reads', () => {
   assert.doesNotMatch(rules, /allow read:\s*if\s*isSignedIn\(\);/);
   assert.doesNotMatch(rules, /allow list:\s*if\s*isSignedIn\(\);/);
   assert.match(rules, /isValidUserProfile\(incoming\(\), userId\)/);
   assert.match(rules, /isValidUserPrivateInfo\(incoming\(\), userId\)/);
   assert.match(rules, /isValidFriendRelation\(incoming\(\)\)/);
   assert.match(rules, /isValidRoom\(incoming\(\), roomId\)/);
+  assert.match(rules, /isValidRoomInvite\(incoming\(\), inviteId\)/);
   assert.match(rules, /isValidMatch\(incoming\(\), matchId\)/);
   assert.match(rules, /isValidMatchHistory\(incoming\(\)\)/);
   assert.match(rules, /isValidTransaction\(incoming\(\), transactionId\)/);
   assert.match(rules, /affectedKeys\(\)\.hasOnly\(/);
   assert.match(rules, /incoming\(\)\.coins == 15000/);
+  assert.match(rules, /resource == null \|\| isRoomParticipant\(existing\(\)\)/);
+  assert.match(rules, /incoming\(\)\.level > existing\(\)\.level/);
   assert.match(rules, /isRoomParticipant\(/);
   assert.match(rules, /isMatchParticipant\(/);
 });
+
 

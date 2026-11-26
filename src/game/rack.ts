@@ -139,7 +139,7 @@ export function createInitialRulesState(
     headstringOnly: true,
     isBreakShot: true,
     foulReason: null,
-    lastEventMessage: gameVariant === '9ball' ? '9-Ball Break Shot' : 'Break Shot',
+    lastEventMessage: gameVariant === '9ball' ? '9 Ball Break Shot' : 'Break Shot',
     winner: null,
     winReason: null,
     shotCountA: 0,
